@@ -1,0 +1,98 @@
+// RemoteDesk — agente para Windows: registro, captura de pantalla y control
+// remoto (mouse/teclado vía SendInput).
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"remotedesk/agent/internal/agent"
+	"remotedesk/agent/internal/capture"
+	"remotedesk/agent/internal/config"
+	"remotedesk/agent/internal/control"
+)
+
+func main() {
+	// Antes que cualquier API de pantalla: coordenadas en píxeles físicos.
+	control.EnableDPIAwareness()
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	configPath := flag.String("config", config.DefaultPath(), "ruta del archivo de configuración del agente")
+	serverURL := flag.String("server", "", "URL WebSocket de señalización (ej. ws://192.168.1.10:8080/ws/agent)")
+	alias := flag.String("alias", "", "nombre visible de esta máquina")
+	fps := flag.Int("fps", 30, "cuadros por segundo de la captura")
+	bitrate := flag.String("bitrate", "4M", "bitrate objetivo del encoder H.264 (ej. 4M)")
+	monitor := flag.Int("monitor", 0, "índice de monitor a capturar (ddagrab output_idx)")
+	encoder := flag.String("encoder", "auto", "encoder H.264: auto | nvenc | qsv | amf | x264")
+	ffmpegPath := flag.String("ffmpeg", "ffmpeg", "ruta al ejecutable de FFmpeg")
+	controlOn := flag.Bool("control", true, "permitir control remoto de mouse y teclado")
+	flag.Parse()
+
+	cfg, created, err := config.LoadOrCreate(*configPath)
+	if err != nil {
+		log.Error("no se pudo cargar la configuración", "path", *configPath, "err", err)
+		os.Exit(1)
+	}
+	if *serverURL != "" {
+		cfg.ServerURL = *serverURL
+	}
+	if *alias != "" {
+		cfg.Alias = *alias
+	}
+	if created {
+		log.Info("configuración creada", "path", *configPath)
+	}
+
+	fmt.Println("┌─ RemoteDesk Agent ───────────────────────────────")
+	fmt.Printf("│ ID de esta máquina : %s\n", cfg.MachineID)
+	fmt.Printf("│ PIN (se usará en Fase 3) : %s\n", cfg.PIN)
+	controlLabel := "habilitado"
+	if !*controlOn {
+		controlLabel = "deshabilitado (solo ver)"
+	}
+	fmt.Printf("│ Alias              : %s\n", cfg.Alias)
+	fmt.Printf("│ Servidor           : %s\n", cfg.ServerURL)
+	fmt.Printf("│ Control remoto     : %s\n", controlLabel)
+	fmt.Println("└──────────────────────────────────────────────────")
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Modo de diagnóstico: recorre todo el camino de control (data channel →
+	// handler → coordenadas) pero registra los eventos en vez de inyectarlos
+	// con SendInput. Sirve para probar el visor sin tocar el escritorio real.
+	var injector control.Injector
+	if os.Getenv("REMOTEDESK_CONTROL_DRYRUN") == "1" {
+		log.Warn("REMOTEDESK_CONTROL_DRYRUN=1: control en modo dry-run (no se inyectan eventos reales)")
+		injector = control.NewLoggingInjector(func(ev string) {
+			log.Info("control (dry-run)", "event", ev)
+		})
+	}
+
+	a := agent.New(agent.Options{
+		ServerURL:       cfg.ServerURL,
+		MachineID:       cfg.MachineID,
+		Alias:           cfg.Alias,
+		PIN:             cfg.PIN,
+		OS:              "windows",
+		Version:         config.Version,
+		Control:         *controlOn,
+		ControlInjector: injector,
+		Capture: capture.Options{
+			FFmpegPath: *ffmpegPath,
+			FPS:        *fps,
+			Bitrate:    *bitrate,
+			Monitor:    *monitor,
+			Encoder:    *encoder,
+			Log:        log,
+		},
+		Log: log,
+	})
+	a.Run(ctx)
+	log.Info("agente detenido")
+}

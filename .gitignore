@@ -1,0 +1,16 @@
+# Binarios y datos locales
+bin/
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Node / visor
+node_modules/
+viewer/dist/
+*.tsbuildinfo
+
+# Logs y basura del sistema
+*.log
+.DS_Store
+Thumbs.db
