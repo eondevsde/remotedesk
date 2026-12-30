@@ -125,6 +125,31 @@ curl https://rd.ejemplo.com/api/health
 > (certificados de Let's Encrypt obtenidos con certbot u otro cliente; hay que
 > renovarlos y reiniciar el servicio).
 
+## Alternativa a coturn: `remotedesk-turn` (Windows o Linux)
+
+Si no se puede usar coturn (por ejemplo en un servidor Windows), el repo
+incluye **`remotedesk-turn`** (`server/cmd/remotedesk-turn`), un TURN/STUN
+propio en Go con las mismas credenciales efímeras. Escucha UDP y TCP en 3478 y
+reserva los relays en un rango fijo, pensado para estar detrás de un NAT con
+reenvío de puertos:
+
+```powershell
+.\remotedesk-turn.exe -public 203.0.113.10 -secret "UN_SECRETO_LARGO" `
+  -listen-udp 0.0.0.0:3478 -listen-tcp 0.0.0.0:3478 -relay-min 49160 -relay-max 49200 `
+  -log C:\RemoteDesk\turn.log
+```
+
+- `-public`: IP pública del router (la que se anuncia como dirección de relay).
+- En el router/NAT reenviar a esta máquina: UDP 3478, TCP 3478 y UDP
+  49160–49200.
+- En el firewall de Windows, `scripts/server-firewall.ps1` abre exactamente
+  esos puertos (y `-Remove` los quita).
+- `-user` / `-pass` permiten credenciales fijas en lugar de `-secret`.
+- Para verificar que el relay público funciona: agente con `-ice-policy relay`
+  y visor con `?ice=relay` en la URL; en el log de `remotedesk-turn` deben
+  aparecer líneas `auth ok` y en `chrome://webrtc-internals` un par `relay`
+  funcionando.
+
 ## 5. Agente en la PC controlada
 
 El agente necesita el mismo secreto y las URLs de STUN/TURN del VPS. Ejemplo

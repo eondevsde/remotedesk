@@ -10,6 +10,9 @@ node_modules/
 viewer/dist/
 *.tsbuildinfo
 
+# Paquetes para servidores (release/)
+release/
+
 # Logs y basura del sistema
 *.log
 .DS_Store

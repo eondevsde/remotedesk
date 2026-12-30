@@ -20,9 +20,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'falló la compilación del servidor' }
 } finally { Pop-Location }
 
-Write-Host '>> Compilando dev-turn (TURN mínimo para pruebas locales)...' -ForegroundColor Cyan
+Write-Host '>> Compilando servidores TURN (remotedesk-turn y dev-turn)...' -ForegroundColor Cyan
 Push-Location (Join-Path $root 'server')
 try {
+    go build -trimpath -ldflags '-s -w' -o (Join-Path $bin 'remotedesk-turn.exe') ./cmd/remotedesk-turn
+    if ($LASTEXITCODE -ne 0) { throw 'falló la compilación de remotedesk-turn' }
     go build -trimpath -ldflags '-s -w' -o (Join-Path $bin 'dev-turn.exe') ./cmd/dev-turn
     if ($LASTEXITCODE -ne 0) { throw 'falló la compilación de dev-turn' }
 } finally { Pop-Location }

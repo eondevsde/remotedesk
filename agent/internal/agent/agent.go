@@ -43,6 +43,9 @@ type Options struct {
 	ControlInjector control.Injector
 	// ICE configura STUN/TURN para las PeerConnection (vacío = solo LAN).
 	ICE icecfg.Config
+	// ICEPolicy: "" / "all" usa todos los candidatos; "relay" obliga a pasar
+	// por el relay TURN (diagnóstico y pruebas a través del TURN público).
+	ICEPolicy string
 	// TLSCAFile es un certificado PEM de CA para wss:// con certificado propio.
 	TLSCAFile string
 	// TLSSkipVerify desactiva la verificación TLS (solo pruebas).
@@ -461,9 +464,11 @@ func (a *Agent) handleOffer(msg *protocol.Message) error {
 		return err
 	}
 
-	pc, err := a.api.NewPeerConnection(webrtc.Configuration{
-		ICEServers: a.opts.ICE.Servers(time.Now()),
-	})
+	rtcCfg := webrtc.Configuration{ICEServers: a.opts.ICE.Servers(time.Now())}
+	if a.opts.ICEPolicy == "relay" {
+		rtcCfg.ICETransportPolicy = webrtc.ICETransportPolicyRelay
+	}
+	pc, err := a.api.NewPeerConnection(rtcCfg)
 	if err != nil {
 		lease.Release()
 		return fmt.Errorf("crear PeerConnection: %w", err)

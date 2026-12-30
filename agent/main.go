@@ -42,7 +42,12 @@ func main() {
 	turnTTL := flag.Duration("turn-ttl", icecfg.DefaultTURNTTL, "vigencia de las credenciales TURN efímeras que usa el agente")
 	tlsCA := flag.String("tls-ca", "", "certificado PEM de la CA para wss:// con certificado propio (opcional)")
 	tlsSkip := flag.Bool("tls-skip-verify", false, "no verificar el certificado TLS del servidor (solo pruebas)")
+	icePolicy := flag.String("ice-policy", "all", "política ICE: all (normal) | relay (forzar todo por el relay TURN, para diagnóstico)")
 	flag.Parse()
+	if *icePolicy != "all" && *icePolicy != "relay" {
+		fmt.Fprintf(os.Stderr, "valor inválido para -ice-policy: %q (usar all | relay)\n", *icePolicy)
+		os.Exit(2)
+	}
 	if *approve != "ask" && *approve != "auto" && *approve != "deny" {
 		fmt.Fprintf(os.Stderr, "valor inválido para -approve: %q (usar ask | auto | deny)\n", *approve)
 		os.Exit(2)
@@ -118,6 +123,7 @@ func main() {
 		Approval:        *approve,
 		ControlInjector: injector,
 		ICE:             iceCfg,
+		ICEPolicy:       *icePolicy,
 		TLSCAFile:       *tlsCA,
 		TLSSkipVerify:   *tlsSkip,
 		Capture: capture.Options{

@@ -42,7 +42,8 @@ RemoteDesk/
 │       └── protocol/            # mensajes JSON
 ├── server/                      # Servidor de señalización Go
 │   ├── main.go
-│   ├── cmd/dev-turn/            # TURN mínimo para pruebas locales (no producción)
+│   ├── cmd/remotedesk-turn/     # TURN/STUN propio (Windows/Linux) con relay en rango fijo
+│   ├── cmd/dev-turn/            # TURN mínimo para pruebas locales
 │   └── internal/
 │       ├── api/                 # REST (/api/health, /api/machines) + WS + estáticos
 │       ├── hub/                 # registro de agentes/visores y enrutamiento de sesiones
@@ -176,6 +177,7 @@ Flags útiles (`remotedesk-agent.exe -h`):
 | `-turn-ttl` | `1h` | vigencia de las credenciales TURN efímeras del agente |
 | `-tls-ca` | vacío | certificado PEM de una CA propia para `wss://` (certificado no público) |
 | `-tls-skip-verify` | `false` | no verificar el certificado TLS del servidor (solo pruebas) |
+| `-ice-policy` | `all` | `relay` fuerza a que todo el tráfico pase por el relay TURN (diagnóstico / probar el TURN público aunque las PCs estén en la misma LAN) |
 
 `REMOTEDESK_CONTROL_DRYRUN=1` (variable de entorno, solo diagnóstico): el agente
 recorre todo el camino de control (data channel → handler → coordenadas) pero
@@ -332,8 +334,18 @@ están en [`deploy/`](deploy).
     coturn.
   - [`docs/deploy-vps.md`](docs/deploy-vps.md) describe el despliegue completo
     (VPS + coturn + Caddy + systemd) y [`deploy/`](deploy) trae los archivos de
-    ejemplo. `server/cmd/dev-turn` es un TURN mínimo (solo UDP) para probar
-    los candidatos `relay` en desarrollo; no reemplaza a coturn en producción.
+    ejemplo. **`remotedesk-turn`** (`server/cmd/remotedesk-turn`) es un
+    TURN/STUN propio en Go pensado para servidores Windows o donde no se quiera
+    coturn: escucha UDP y TCP en 3478, acepta las mismas credenciales efímeras
+    (o usuario/contraseña fijos) y reserva los relays en un rango fijo
+    (`-relay-min`/`-relay-max`, por defecto 49160–49200) con `-public` como IP
+    pública, para poder reenviar solo esos puertos en un router/NAT.
+    `server/cmd/dev-turn` es un TURN mínimo adicional solo para pruebas
+    locales.
+  - **Diagnóstico de relay**: el agente con `-ice-policy relay` y el visor con
+    `?ice=relay` en la URL fuerzan `iceTransportPolicy: relay`, así se puede
+    comprobar que el TURN público funciona aunque las dos PCs estén en la misma
+    LAN.
 - **Seguridad desde el inicio**:
   - ID de máquina de 9 dígitos y PIN generados con `crypto/rand` y persistidos
     por el agente; el servidor guarda el PIN como hash bcrypt.
@@ -511,9 +523,17 @@ de coturn:
   El visor por HTTPS/WSS con certificado autofirmado no se pudo automatizar
   (Chrome muestra su pantalla de advertencia); con un certificado público de
   Let's Encrypt usa el mismo camino ya probado en LAN/HTTP.
-- **Pendiente**: desplegar en un VPS real (coturn + Caddy o TLS directo con
-  Let's Encrypt) y probar entre dos redes distintas; y `turns:` (TURN con TLS)
-  si se habilita en coturn.
+- **Relay obligatorio con `remotedesk-turn`**: con `remotedesk-turn` (UDP y
+  TCP en 3478, relay en 49160–49200), agente con `-ice-policy relay` y visor
+  con `?ice=relay`, la oferta de Chrome tuvo **solo** candidatos `relay` (2) y
+  la respuesta de Pion **solo** `relay` (1); quedó un único par
+  `succeeded`/`nominated`, el canal de control abrió y el video se decodificó
+  en 1920×1080. El log de `remotedesk-turn` registró `auth ok` para el visor
+  (`viewer-…`) y para el agente (`agent-…`), o sea que las reservas TURN con
+  credenciales efímeras y el rango de relay funcionaron de punta a punta.
+- **Pendiente**: desplegar en un servidor público (coturn o `remotedesk-turn`
+  detrás de NAT con reenvío de puertos + HTTPS/WSS con Let's Encrypt) y probar
+  entre dos redes distintas; y `turns:` (TURN con TLS) si se habilita.
 
 ## Próximos pasos (plan)
 

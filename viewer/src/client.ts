@@ -66,6 +66,8 @@ export class RemoteDeskClient {
   private pins = new Map<string, { machineId: string; pin: string }>();
   // Servidores STUN/TURN que envía el servidor en ice_config (vacío = solo LAN).
   private iceServers: RTCIceServer[] = [];
+  // Diagnóstico: abrir el visor con ?ice=relay fuerza todo el tráfico por TURN.
+  private forceRelay = false;
 
   constructor() {
     this.state = {
@@ -74,6 +76,11 @@ export class RemoteDeskClient {
       tiles: [this.newEmptyTile(), this.newEmptyTile(), this.newEmptyTile()],
       streams: {},
     };
+    try {
+      this.forceRelay = new URLSearchParams(window.location.search).get('ice') === 'relay';
+    } catch {
+      this.forceRelay = false;
+    }
     // Hook de depuración (consola del navegador / herramientas de desarrollo).
     (window as unknown as { __remoteDesk?: RemoteDeskClient }).__remoteDesk = this;
   }
@@ -379,7 +386,9 @@ export class RemoteDeskClient {
     try {
       // STUN/TURN según la configuración que mandó el servidor (ice_config);
       // sin configuración queda vacío y se usan solo candidatos host (LAN).
-      pc = new RTCPeerConnection({ iceServers: this.iceServers });
+      const rtcConfig: RTCConfiguration = { iceServers: this.iceServers };
+      if (this.forceRelay) rtcConfig.iceTransportPolicy = 'relay';
+      pc = new RTCPeerConnection(rtcConfig);
     } catch (err) {
       this.updateTile(slot, {
         status: 'error',
