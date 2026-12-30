@@ -5,12 +5,14 @@ funcionalidad de AnyDesk (sin clonar marca ni código). El objetivo final es
 **ver y controlar varias computadoras Windows a la vez en una grilla**, tanto
 en LAN como por internet.
 
-**Estado actual: Fases 0, 1 y 2 — ver y controlar en LAN.**
+**Estado actual: Fases 0, 1 y 2 completas + Fase 3 (PIN y aprobación de conexión).**
 El agente captura la pantalla, la codifica en H.264 y la envía por WebRTC; el
 visor web muestra una grilla de 3 o más tiles con video en vivo y permite
 controlar el mouse y el teclado de cada máquina desde su tile (data channel
-`control` → `SendInput` en Windows). Todavía no hay audio, archivos,
-internet/TURN ni aprobación de conexión.
+`control` → `SendInput` en Windows). Cada conexión exige el **PIN** de la
+máquina y la **aprobación** de la persona frente a ella. Todavía no hay
+internet/TURN/TLS, audio, archivos ni acceso desatendido gratuito (aunque se
+puede activar con `-approve=auto`).
 
 ## Stack
 
@@ -50,7 +52,8 @@ RemoteDesk/
 ├── docs/protocol.md             # protocolo de señalización
 ├── scripts/
 │   ├── dev.ps1                  # abre servidor + visor (Vite) + agente
-│   └── build.ps1                # compila binarios y visor
+│   ├── build.ps1                # compila binarios y visor
+│   └── lan-firewall.ps1         # reglas de firewall para usar entre PCs de la LAN
 └── remotedesk-prompt-y-plan.md  # documento de inicio y plan por fases
 ```
 
@@ -87,21 +90,34 @@ En el visor:
 1. La grilla arranca con 3 tiles vacíos (podés agregar más con “+ Agregar
    pantalla” o quitar tiles).
 2. En la barra lateral aparecen las máquinas registradas (en línea primero).
-3. Pulsá **Ver** en una máquina (o elegila en un tile vacío) y el video en vivo
-   aparece en el tile. Repetí para ver varias máquinas en paralelo.
-4. Con el video en vivo, el encabezado del tile muestra **Solo ver |
+3. Pulsá **Ver** en una máquina (o elegila en un tile vacío). El tile pide el
+   **PIN** de esa máquina (el que muestra la ventana del agente; si es
+   incorrecto lo indica y deja reintentar). Al enviarlo, el tile queda
+   “Esperando aprobación en la máquina remota…”.
+4. En la **máquina remota**, la ventana del agente muestra la solicitud
+   (`Visor xxxxxxxx quiere ver/controlar esta máquina`) y pregunta
+   `¿Aceptar conexión? [s/n]`. Si escribís `s` + Enter, el video aparece en el
+   tile; si escribís `n` o no contestás en 60 s, el visor muestra el rechazo o
+   el timeout. Repetí con otras máquinas para ver varias en paralelo.
+5. Con el video en vivo, el encabezado del tile muestra **Solo ver |
    Controlar**. Al pulsar **Controlar**, el mouse y el teclado de ese tile se
    envían a la máquina remota: el tile queda con borde ámbar y el aviso
    “CONTROLANDO”, el cursor local se oculta y se ve el cursor remoto dentro
    del video. Solo un tile controla a la vez (al activar otro, el anterior se
    suelta).
-5. **Esc**, cambiar el foco a otra ventana, pulsar **Solo ver** o **Dejar de
+6. **Esc**, cambiar el foco a otra ventana, pulsar **Solo ver** o **Dejar de
    ver** sueltan el control y todas las teclas/botones que estuvieran
    presionados. Los atajos reservados por el navegador (Ctrl+W, Ctrl+T, etc.)
    no se pueden capturar.
-6. Si el agente se inició con `-control=false`, el botón **Controlar** queda
+7. Si el agente se inició con `-control=false`, el botón **Controlar** queda
    deshabilitado y el tooltip explica que el control no está disponible en la
    máquina remota.
+8. Si la conexión se corta por un problema pasajero (la máquina remota se
+   reinicia o se cae el servidor), el visor reintenta solo con el PIN que
+   tiene en memoria; si la máquina vuelve, hay que **volver a aprobar** la
+   nueva solicitud en ella. Con **Reintentar** tampoco se vuelve a pedir el
+   PIN mientras el tile siga abierto (el PIN solo vive en memoria, no se
+   guarda en disco).
 
 ## Build de producción (un solo servidor)
 
@@ -142,6 +158,7 @@ Flags útiles (`remotedesk-agent.exe -h`):
 | `-encoder` | `auto` | `auto` prueba nvenc → qsv → amf → x264 |
 | `-ffmpeg` | `ffmpeg` | ruta al ejecutable de FFmpeg |
 | `-control` | `true` | permitir control remoto de mouse y teclado (`false` = solo ver) |
+| `-approve` | `ask` | aprobación de conexiones: `ask` pregunta `[s/n]` en la consola, `auto` acepta siempre (desatendido), `deny` rechaza siempre. El PIN se exige igual |
 
 `REMOTEDESK_CONTROL_DRYRUN=1` (variable de entorno, solo diagnóstico): el agente
 recorre todo el camino de control (data channel → handler → coordenadas) pero
@@ -172,10 +189,11 @@ access unit que el IDR y el visor no depende de paquetes previos.
   - `machines`: `id` (9 dígitos), `alias`, `os`, `pin_hash` (bcrypt),
     `public_key` (reservado Fase 3), `created_at`, `last_seen_at`.
   - `users`: `id`, `name`, `created_at` (mínimo, se usará en Fase 3).
-  - `sessions`: auditoría de cada visualización (`id` = sessionId, `machine_id`,
-    `viewer_id` efímero, `status`, `started_at`, `ended_at`).
+  - `sessions`: auditoría de cada visualización aprobada (`id` = sessionId,
+    `machine_id`, `viewer_id` efímero, `status`, `started_at`, `ended_at`).
   - `permissions`: whitelist usuario↔máquina (`can_view`, `can_control`).
-  - `connection_requests`: solicitudes/aprobaciones de conexión (Fase 3).
+  - `connection_requests`: solicitudes de aprobación de conexión (`id` =
+    sessionId, `status` pending/approved/denied/expired/cancelled).
 - El servidor mantiene en memoria quién está online y enruta oferta/respuesta e
   ICE por `sessionId`. La lista de máquinas se transmite a todos los visores
   ante cada registro/desconexión.
@@ -235,22 +253,49 @@ access unit que el IDR y el visor no depende de paquetes previos.
     el estado de teclas/botones presionados por sesión y los suelta todos al
     cerrarse el data channel o la sesión (aunque el visor desaparezca), para
     evitar teclas o botones “pegados”. **Esc** sale del modo control y no se
-    envía a la máquina remota. En Fase 2 cualquier visor de la LAN puede
-    controlar: el PIN, la aprobación y la whitelist llegan en Fase 3.
+    envía a la máquina remota.
+- **PIN y aprobación de conexión (Fase 3)**:
+  - El visor pide el PIN de la máquina antes de contactar al servidor
+    (`watch` lleva `pin`). El servidor lo compara contra el hash bcrypt
+    (`machines.pin_hash`) y limita la fuerza bruta: **5 PIN incorrectos en
+    1 minuto bloquean la máquina 30 s** (`too_many_attempts`), aunque después
+    llegue el PIN correcto. Un acierto limpia los fallos.
+  - Con el PIN correcto el servidor crea una **solicitud pendiente**
+    (`connection_requests.status = pending`) y le pide aprobación al agente
+    (`viewer_join`). El agente, por defecto (`-approve=ask`), muestra en su
+    consola quién solicita conectarse y pregunta `¿Aceptar conexión? [s/n]`.
+    `-approve=auto` acepta siempre (acceso desatendido, el PIN sigue siendo
+    obligatorio) y `-approve=deny` rechaza siempre.
+  - El servidor **no retransmite la oferta SDP ni candidatos ICE** hasta que
+    el agente responde `approval` con `approved: true`; recién entonces le
+    manda `watch_approved` al visor. El agente además consume esa aprobación
+    una sola vez antes de aceptar la oferta. Si el agente rechaza, el visor
+    muestra “La máquina remota rechazó la conexión”; si no contesta en
+    **60 s**, la solicitud expira y muestra “La máquina remota no respondió a
+    tiempo”. Si el visor cancela mientras espera, se registra `cancelled` y se
+    le avisa al agente para que cancele la pregunta.
+  - La fila de `sessions` se crea recién cuando la conexión se aprueba; las
+    solicitudes quedan auditadas en `connection_requests` (`pending` →
+    `approved` | `denied` | `expired` | `cancelled`).
+  - En el visor el PIN vive **solo en memoria** por tile (para los reintentos
+    automáticos y **Reintentar**); **Dejar de ver** o cambiar de máquina lo
+    borra y vuelve a pedirlo.
 - **Seguridad desde el inicio**:
   - ID de máquina de 9 dígitos y PIN generados con `crypto/rand` y persistidos
     por el agente; el servidor guarda el PIN como hash bcrypt.
-  - Cifrado DTLS-SRTP obligatorio de WebRTC.
+  - Cifrado DTLS-SRTP obligatorio de WebRTC (video y data channel `control`).
   - Validación de `Origin` en el WebSocket (solo mismo host/localhost o
     clientes sin Origin, como el agente) para evitar que una web cualquiera
     use el servidor local.
-  - El PIN **no se exige todavía** (Fase 1 es solo LAN y solo ver); la
-    verificación de PIN, la aprobación de conexión y la whitelist llegan en
-    Fase 3.
+  - Verificación de PIN con límite de intentos, aprobación obligatoria en la
+    máquina remota y sesión creada solo tras la aprobación. La whitelist por
+    usuario (`permissions`/`users`) queda para cuando exista autenticación de
+    usuarios; el servidor aún habla HTTP/WS plano (pensado para LAN o detrás
+    de un proxy TLS).
 
-## Limitaciones conocidas (Fases 1 y 2)
+## Limitaciones conocidas (Fases 1 a 3)
 
-- Solo LAN (sin STUN/TURN, sin internet).
+- Solo LAN (sin STUN/TURN, sin internet, sin TLS/WSS propio todavía).
 - El control remoto solo está implementado en agentes **Windows**; no hay
   portapapeles, archivos, audio ni grabación.
 - **UIPI / escritorio seguro**: `SendInput` no puede inyectar sobre ventanas
@@ -271,13 +316,19 @@ access unit que el IDR y el visor no depende de paquetes previos.
 - Solo hay captura/control de un monitor por agente; cada tile muestra una
   máquina y el servidor no limita la cantidad de visores por máquina ni de
   tiles por visor (uso personal).
-- Cualquier visor de la LAN puede ver y controlar sin PIN ni aprobación
-  (Fase 3).
+- **Aprobación por consola**: la pregunta de aprobación del agente es texto en
+  su ventana (`[s/n]` + Enter); todavía no hay diálogo gráfico ni ícono en la
+  bandeja. Si el agente corre sin consola interactiva (stdin cerrado), rechaza
+  las conexiones salvo que se use `-approve=auto`. El PIN se muestra en la
+  consola del agente y en `agent.json`.
+- **PIN**: no hay límite global por IP (el bloqueo es por máquina, 30 s tras 5
+  fallos) ni se puede cambiar desde la interfaz (se edita `agent.json`).
 - Si el agente se reinicia o el servidor se cae, el visor reintenta la sesión
-  automáticamente durante ~15 s; si la máquina sigue sin volver, el tile queda
-  en error con “Reintentar”.
-- El PIN se muestra en la consola del agente y se guarda en texto plano en el
-  `agent.json` local (necesario para reenviarlo al registrarse).
+  automáticamente durante ~15 s (con el PIN en memoria) y la máquina remota
+  debe aprobar de nuevo; si la máquina sigue sin volver, el tile queda en
+  error con “Reintentar”.
+- El agente guarda el PIN en texto plano en su `agent.json` local (necesario
+  para reenviarlo al registrarse); el servidor solo guarda el hash bcrypt.
 
 ## Estado verificado (Fase 1)
 
@@ -336,12 +387,44 @@ visor real y el agente `x264`:
   de la LAN (y confirmar el ajuste fino en multi-monitor con escalados
   distintos).
 
+## Estado verificado (Fase 3 — PIN y aprobación)
+
+Probado en Windows 11 (Chrome) con el servidor y el agente `x264` en modo
+dry-run, contra el visor real:
+
+- **PIN**: al pulsar **Ver** el tile muestra el formulario de PIN con foco
+  automático; un PIN incorrecto muestra “PIN incorrecto”, limpia el campo y
+  permite reintentar; el PIN correcto pasa a la solicitud de aprobación.
+- **Límite de intentos**: 5 PIN incorrectos seguidos → el 6.º intento (incluso
+  con el PIN correcto) responde “Demasiados PIN incorrectos; probá de nuevo en
+  29 s”; pasados los 30 s el PIN correcto vuelve a funcionar.
+- **`-approve=auto`**: la solicitud se aprueba al instante y el tile pasa a
+  streaming con el canal de control disponible (se verificó que el control por
+  data channel sigue funcionando después de la aprobación).
+- **`-approve=deny`**: al reiniciar el agente, los tiles reintentan con el PIN
+  en memoria y terminan en error “La máquina remota rechazó la conexión”.
+- **`-approve=ask`**: con la respuesta `s` enviada por stdin (pipe) el agente
+  aprueba y el visor conecta sin volver a pedir el PIN; **Reintentar** reusa el
+  PIN en memoria.
+- **Cancelación**: con la solicitud esperando aprobación, **Dejar de ver** en
+  el tile la cancela; el agente registra “solicitud de conexión cancelada” y en
+  SQLite la solicitud queda `cancelled`.
+- **Timeout**: si la máquina no contesta, el tile muestra “Esperando aprobación
+  en la máquina remota…” durante 60 s y luego el error “La máquina remota no
+  respondió a tiempo”; la solicitud queda `expired` y el agente cancela la
+  pregunta.
+- **Auditoría**: en SQLite se verificaron los estados `approved`, `denied`,
+  `expired` y `cancelled` en `connection_requests`, y que la fila de `sessions`
+  se crea recién al aprobarse y se cierra con `ended_at` al terminar.
+
 ## Próximos pasos (plan)
 
-- **Fase 3 — Internet:** VPS con señalización + coturn, conexión por ID + PIN,
-  aprobación de conexión en la máquina remota, autenticación propia sobre
-  DTLS-SRTP.
-- **Fase 4 — Calidad de vida:** acceso desatendido, portapapeles, archivos,
-  audio, grabación, multi-monitor, whitelist, 2FA, auditoría completa.
+- **Fase 3 — Internet (resto):** VPS con señalización + coturn, STUN/TURN en
+  visor y agentes, TLS/WSS, conexión por ID + PIN desde redes distintas y
+  autenticación propia sobre DTLS-SRTP (la whitelist por usuario queda para
+  cuando existan usuarios).
+- **Fase 4 — Calidad de vida:** diálogo gráfico/bandeja para aprobar
+  conexiones, portapapeles, archivos, audio, grabación, multi-monitor,
+  whitelist, 2FA, auditoría completa.
 - **Fase 5 — Empaquetado:** instalador MSI, autoarranque como servicio/tray,
   actualizaciones.

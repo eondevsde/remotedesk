@@ -3,11 +3,13 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -29,11 +31,32 @@ type Options struct {
 	OS        string
 	Version   string
 	Control   bool // habilitar control remoto de mouse y teclado
+	// Approval decide cómo se responden las solicitudes de conexión:
+	// "ask" (preguntar en la consola, por defecto), "auto" (aceptar siempre) o
+	// "deny" (rechazar siempre).
+	Approval string
 	// ControlInjector permite reemplazar SendInput (diagnóstico/pruebas). Si es
 	// nil se usa SendInput en Windows.
 	ControlInjector control.Injector
 	Capture         capture.Options
 	Log             *slog.Logger
+}
+
+// consoleLine es una línea leída de stdin con su hora de llegada, para poder
+// ignorar respuestas viejas que queden de un pedido anterior.
+type consoleLine struct {
+	text string
+	at   time.Time
+}
+
+// pendingApproval permite cancelar un pedido de aprobación si el visor se va.
+type pendingApproval struct {
+	cancel chan struct{}
+	once   sync.Once
+}
+
+func (p *pendingApproval) close() {
+	p.once.Do(func() { close(p.cancel) })
 }
 
 // Agent es el agente de una máquina.
@@ -46,6 +69,13 @@ type Agent struct {
 	controlEnabled  bool
 	controlRect     control.Rect
 	controlInjector control.Injector
+
+	approvalMode string
+	apprMu       sync.Mutex
+	approvals    map[string]*pendingApproval // pedidos esperando respuesta
+	approved     map[string]time.Time        // sesiones aprobadas esperando oferta
+	linesOnce    sync.Once
+	lines        chan consoleLine
 
 	wsMu    sync.RWMutex
 	ws      *websocket.Conn
@@ -100,10 +130,18 @@ func New(opts Options) *Agent {
 	if opts.Version == "" {
 		opts.Version = protocol.Version
 	}
+	switch opts.Approval {
+	case "auto", "deny", "ask":
+	default:
+		opts.Approval = "ask"
+	}
 	a := &Agent{
-		opts:     opts,
-		log:      opts.Log,
-		sessions: make(map[string]*session),
+		opts:         opts,
+		log:          opts.Log,
+		sessions:     make(map[string]*session),
+		approvalMode: opts.Approval,
+		approvals:    make(map[string]*pendingApproval),
+		approved:     make(map[string]time.Time),
 	}
 	a.stream = newStreamer(opts.Capture, a.log, a.handlePipelineError)
 	a.api = buildH264API(a.log)
@@ -205,6 +243,12 @@ func (a *Agent) Run(ctx context.Context) {
 	}
 }
 
+// wsPongWait es el plazo máximo sin tráfico (ni pongs) antes de dar la conexión
+// por muerta. El servidor hace ping cada 25 s; si la PC se suspendió o la red
+// desapareció, el ReadMessage falla por timeout al volver y el agente reconecta
+// en lugar de quedar colgado sobre una conexión medio abierta.
+const wsPongWait = 70 * time.Second
+
 func (a *Agent) runOnce(ctx context.Context) error {
 	dialer := *websocket.DefaultDialer
 	dialer.HandshakeTimeout = 10 * time.Second
@@ -216,6 +260,7 @@ func (a *Agent) runOnce(ctx context.Context) error {
 	defer func() {
 		a.setWS(nil)
 		_ = ws.Close()
+		a.forgetAllApprovals()
 	}()
 
 	// Cerrar el socket si se cancela el contexto (desbloquea ReadMessage).
@@ -229,6 +274,12 @@ func (a *Agent) runOnce(ctx context.Context) error {
 		}
 	}()
 
+	ws.SetReadLimit(1 << 20)
+	_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
+
 	if err := a.send(protocol.Message{
 		Type:      protocol.TypeRegister,
 		MachineID: a.opts.MachineID,
@@ -241,17 +292,39 @@ func (a *Agent) runOnce(ctx context.Context) error {
 	}
 	a.log.Info("conectado al servidor de señalización, esperando visores", "server", a.opts.ServerURL)
 
-	for {
-		_, data, err := ws.ReadMessage()
-		if err != nil {
-			return err
+	// La lectura del WebSocket va en su propia goroutine para seguir
+	// respondiendo los ping/pong del servidor aunque el worker esté ocupado
+	// (por ejemplo, probando encoders de FFmpeg al iniciar una captura, que
+	// puede tardar varios segundos). Los mensajes se procesan en orden en el
+	// worker; los candidatos ICE que llegan mientras se atiende una oferta
+	// quedan encolados y se aplican apenas termina.
+	msgs := make(chan *protocol.Message, 256)
+	readErr := make(chan error, 1)
+	go func() {
+		defer close(msgs)
+		for {
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				readErr <- err
+				return
+			}
+			var msg protocol.Message
+			if err := json.Unmarshal(data, &msg); err != nil {
+				a.log.Warn("mensaje inválido del servidor", "err", err)
+				continue
+			}
+			msgs <- &msg
 		}
-		var msg protocol.Message
-		if err := json.Unmarshal(data, &msg); err != nil {
-			a.log.Warn("mensaje inválido del servidor", "err", err)
-			continue
-		}
-		a.handleMessage(&msg)
+	}()
+
+	for msg := range msgs {
+		a.handleMessage(msg)
+	}
+	select {
+	case err := <-readErr:
+		return err
+	default:
+		return errors.New("conexión cerrada")
 	}
 }
 
@@ -287,7 +360,10 @@ func (a *Agent) handleMessage(msg *protocol.Message) {
 	case protocol.TypeRegistered:
 		a.log.Info("registrado en el servidor", "machineId", msg.MachineID, "alias", msg.Alias)
 	case protocol.TypeViewerJoin:
-		a.log.Info("un visor solicitó la sesión", "sessionId", msg.SessionID)
+		a.log.Info("un visor solicitó conectarse", "sessionId", msg.SessionID, "solicitante", msg.Message)
+		// La aprobación (pregunta por consola o automática) no debe bloquear el
+		// procesamiento del resto de los mensajes del servidor.
+		go a.requestApproval(msg.SessionID, msg.Message)
 	case protocol.TypeOffer:
 		if err := a.handleOffer(msg); err != nil {
 			a.log.Error("no se pudo atender la oferta", "sessionId", msg.SessionID, "err", err)
@@ -303,6 +379,7 @@ func (a *Agent) handleMessage(msg *protocol.Message) {
 		a.handleICE(msg)
 	case protocol.TypeViewerLeave:
 		a.log.Info("el visor dejó la sesión", "sessionId", msg.SessionID)
+		a.forgetSession(msg.SessionID)
 		a.closeSession(msg.SessionID)
 	case protocol.TypeError:
 		a.log.Warn("error del servidor", "code", msg.Code, "message", msg.Message)
@@ -318,6 +395,12 @@ func (a *Agent) handleOffer(msg *protocol.Message) error {
 	sessionID := msg.SessionID
 	if sessionID == "" {
 		return errors.New("sessionId vacío")
+	}
+
+	// Doble control: solo se atiende la oferta de una sesión que el usuario
+	// aprobó en esta máquina (el servidor tampoco la retransmite antes).
+	if !a.consumeApproval(sessionID) {
+		return errors.New("la conexión no fue aprobada en esta máquina")
 	}
 
 	// Si el visor reutilizó el sessionId, cerrar la sesión anterior.
@@ -449,6 +532,166 @@ func (a *Agent) handleDataChannel(sessionID string, sess *session, dc *webrtc.Da
 		h.ReleaseAll()
 		a.log.Info("canal de control cerrado", "sessionId", sessionID)
 	})
+}
+
+// ---- aprobación de conexiones ----
+//
+// El tiempo de espera lo maneja el servidor (60 s): si nadie responde, expira
+// la solicitud y manda viewer_leave, que cancela este pedido. El agente no
+// responde "denied" por timeout, así el visor distingue un rechazo explícito
+// de una máquina que no contesta.
+
+// consoleLines lee stdin una sola vez y entrega las líneas con su hora.
+func (a *Agent) consoleLines() <-chan consoleLine {
+	a.linesOnce.Do(func() {
+		a.lines = make(chan consoleLine)
+		go func() {
+			defer close(a.lines)
+			sc := bufio.NewScanner(os.Stdin)
+			for sc.Scan() {
+				a.lines <- consoleLine{text: strings.TrimSpace(sc.Text()), at: time.Now()}
+			}
+		}()
+	})
+	return a.lines
+}
+
+// requestApproval pide confirmación para la conexión de un visor y responde al
+// servidor con "approval". En modo "ask" pregunta por consola; la sesión queda
+// pendiente hasta que el usuario escriba s/n o venza el tiempo.
+func (a *Agent) requestApproval(sessionID, who string) {
+	if who == "" {
+		who = "Un visor"
+	}
+	switch a.approvalMode {
+	case "auto":
+		a.log.Info("conexión aprobada automáticamente (-approve=auto)", "sessionId", sessionID, "solicitante", who)
+		a.finishApproval(sessionID, true)
+		return
+	case "deny":
+		a.log.Info("conexión rechazada (-approve=deny)", "sessionId", sessionID, "solicitante", who)
+		a.finishApproval(sessionID, false)
+		return
+	}
+
+	req := &pendingApproval{cancel: make(chan struct{})}
+	a.apprMu.Lock()
+	a.approvals[sessionID] = req
+	a.apprMu.Unlock()
+
+	fmt.Printf("\n┌─ Solicitud de conexión ──────────────────────────────────────\n")
+	fmt.Printf("│ %s quiere ver/controlar esta máquina.\n", who)
+	fmt.Printf("│ Sesión: %s\n", shortID(sessionID))
+	fmt.Printf("└──────────────────────────────────────────────────────────────\n")
+	fmt.Print("¿Aceptar conexión? [s/n]: ")
+
+	promptAt := time.Now()
+	lines := a.consoleLines()
+
+	accept := false
+	answered := false
+wait:
+	for !answered {
+		select {
+		case ln, ok := <-lines:
+			if !ok {
+				// Sin consola interactiva (stdin cerrado): se rechaza por seguridad.
+				a.log.Warn("no hay entrada de consola para pedir aprobación; conexión rechazada (usar -approve=auto para aprobar sin preguntar)", "sessionId", sessionID)
+				break wait
+			}
+			if ln.at.Before(promptAt) {
+				continue // línea vieja de un pedido anterior
+			}
+			answered = true
+			switch strings.ToLower(strings.TrimSpace(ln.text)) {
+			case "s", "si", "sí", "y", "yes", "aceptar":
+				accept = true
+			}
+		case <-req.cancel:
+			fmt.Println()
+			a.log.Info("solicitud de conexión cancelada (el visor se fue o expiró el tiempo)", "sessionId", sessionID)
+			a.apprMu.Lock()
+			if a.approvals[sessionID] == req {
+				delete(a.approvals, sessionID)
+			}
+			a.apprMu.Unlock()
+			return
+		}
+	}
+
+	fmt.Println()
+	a.apprMu.Lock()
+	if a.approvals[sessionID] == req {
+		delete(a.approvals, sessionID)
+	}
+	a.apprMu.Unlock()
+	a.finishApproval(sessionID, accept)
+}
+
+// finishApproval registra la decisión (si acepta, habilita la oferta de esa
+// sesión) y se la informa al servidor.
+func (a *Agent) finishApproval(sessionID string, accept bool) {
+	if accept {
+		now := time.Now()
+		a.apprMu.Lock()
+		for id, ts := range a.approved {
+			if now.Sub(ts) > 2*time.Minute {
+				delete(a.approved, id)
+			}
+		}
+		a.approved[sessionID] = now
+		a.apprMu.Unlock()
+		a.log.Info("conexión aprobada", "sessionId", sessionID)
+	} else {
+		a.log.Info("conexión rechazada", "sessionId", sessionID)
+	}
+	if err := a.send(protocol.Message{Type: protocol.TypeApproval, SessionID: sessionID, Approved: accept}); err != nil {
+		a.log.Warn("no se pudo enviar la respuesta de aprobación", "sessionId", sessionID, "err", err)
+		a.forgetSession(sessionID)
+	}
+}
+
+// consumeApproval indica si la sesión fue aprobada y consume la aprobación.
+func (a *Agent) consumeApproval(sessionID string) bool {
+	a.apprMu.Lock()
+	defer a.apprMu.Unlock()
+	if _, ok := a.approved[sessionID]; !ok {
+		return false
+	}
+	delete(a.approved, sessionID)
+	return true
+}
+
+// forgetSession descarta el estado de aprobación de una sesión y cancela el
+// pedido pendiente (si lo hay).
+func (a *Agent) forgetSession(sessionID string) {
+	a.apprMu.Lock()
+	req := a.approvals[sessionID]
+	delete(a.approvals, sessionID)
+	delete(a.approved, sessionID)
+	a.apprMu.Unlock()
+	if req != nil {
+		req.close()
+	}
+}
+
+// forgetAllApprovals limpia todo al perderse la conexión con el servidor.
+func (a *Agent) forgetAllApprovals() {
+	a.apprMu.Lock()
+	pending := a.approvals
+	a.approvals = make(map[string]*pendingApproval)
+	a.approved = make(map[string]time.Time)
+	a.apprMu.Unlock()
+	for _, req := range pending {
+		req.close()
+	}
+}
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }
 
 func (a *Agent) handleICE(msg *protocol.Message) {

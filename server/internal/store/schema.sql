@@ -1,4 +1,4 @@
--- RemoteDesk — esquema SQLite inicial (Fase 0)
+-- RemoteDesk — esquema SQLite (Fase 0 y 3)
 -- Se aplica al arrancar el servidor (idempotente).
 
 CREATE TABLE IF NOT EXISTS users (
@@ -11,8 +11,8 @@ CREATE TABLE IF NOT EXISTS machines (
     id           TEXT PRIMARY KEY,          -- ID de 9 dígitos generado por el agente
     alias        TEXT NOT NULL,
     os           TEXT NOT NULL DEFAULT 'windows',
-    pin_hash     TEXT NOT NULL DEFAULT '',   -- bcrypt del PIN (se aplicará en Fase 3)
-    public_key   TEXT,                      -- reservado para autenticación propia (Fase 3)
+    pin_hash     TEXT NOT NULL DEFAULT '',   -- bcrypt del PIN (se exige al visor desde Fase 3)
+    public_key   TEXT,                      -- reservado para autenticación propia sobre DTLS-SRTP
     created_at   TEXT NOT NULL,
     last_seen_at TEXT
 );
@@ -38,12 +38,12 @@ CREATE TABLE IF NOT EXISTS permissions (
     UNIQUE (machine_id, user_id)
 );
 
--- Lista blanca / solicitudes de conexión (se usarán en Fase 3)
+-- Solicitudes de aprobación de conexión (id = sessionId).
 CREATE TABLE IF NOT EXISTS connection_requests (
     id          TEXT PRIMARY KEY,
     machine_id  TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
     viewer_id   TEXT,
-    status      TEXT NOT NULL DEFAULT 'pending', -- pending | approved | denied | expired
+    status      TEXT NOT NULL DEFAULT 'pending', -- pending | approved | denied | expired | cancelled
     created_at  TEXT NOT NULL,
     resolved_at TEXT
 );

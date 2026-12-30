@@ -26,6 +26,19 @@ var (
 	sessionIDMax = 64
 )
 
+const (
+	// approvalTimeout es lo máximo que una solicitud de conexión puede quedar
+	// esperando que la máquina remota la acepte.
+	approvalTimeout = 60 * time.Second
+
+	// Límite de intentos de PIN por máquina: al llegar a pinMaxFailures
+	// fallos dentro de pinFailureWindow, la máquina queda bloqueada
+	// pinLockDuration para frenar fuerza bruta contra el PIN.
+	pinMaxFailures   = 5
+	pinFailureWindow = time.Minute
+	pinLockDuration  = 30 * time.Second
+)
+
 type agent struct {
 	machineID string
 	alias     string
@@ -43,6 +56,11 @@ type session struct {
 	machineID string
 	agent     *agent
 	viewer    *viewer
+	// approved indica que la máquina remota aceptó la solicitud; hasta que eso
+	// pasa no se retransmiten oferta ni candidatos ICE.
+	approved bool
+	// approval es el temporizador que expira una solicitud pendiente.
+	approval *time.Timer
 }
 
 // Hub es el núcleo del servidor de señalización.
@@ -54,6 +72,7 @@ type Hub struct {
 	agents   map[string]*agent
 	viewers  map[string]*viewer
 	sessions map[string]*session
+	pinFails map[string][]time.Time // intentos fallidos de PIN por máquina
 }
 
 // New crea un Hub.
@@ -64,12 +83,20 @@ func New(st *store.Store, log *slog.Logger) *Hub {
 		agents:   make(map[string]*agent),
 		viewers:  make(map[string]*viewer),
 		sessions: make(map[string]*session),
+		pinFails: make(map[string][]time.Time),
 	}
 }
 
 // Machines devuelve la lista de máquinas (DB + estado online) para el visor.
 func (h *Hub) Machines() []protocol.Machine {
 	return h.machineList()
+}
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }
 
 // ServeAgent atiende la conexión WebSocket de un agente hasta que se corta.
@@ -156,6 +183,8 @@ func (h *Hub) registerAgent(c *conn, msg *protocol.Message) (*agent, error) {
 	h.mu.Lock()
 	old := h.agents[msg.MachineID]
 	h.agents[msg.MachineID] = a
+	// Un agente nuevo invalida bloqueos de PIN pendientes.
+	delete(h.pinFails, msg.MachineID)
 	h.mu.Unlock()
 
 	if old != nil {
@@ -173,6 +202,21 @@ func (h *Hub) registerAgent(c *conn, msg *protocol.Message) (*agent, error) {
 	return a, nil
 }
 
+// takeSessionLocked quita una sesión del mapa y detiene su temporizador de
+// aprobación. Debe llamarse con h.mu tomado.
+func (h *Hub) takeSessionLocked(id string) *session {
+	s := h.sessions[id]
+	if s == nil {
+		return nil
+	}
+	delete(h.sessions, id)
+	if s.approval != nil {
+		s.approval.Stop()
+		s.approval = nil
+	}
+	return s
+}
+
 func (h *Hub) removeAgent(a *agent) {
 	h.mu.Lock()
 	if cur := h.agents[a.machineID]; cur == a {
@@ -181,8 +225,9 @@ func (h *Hub) removeAgent(a *agent) {
 	var dropped []*session
 	for id, s := range h.sessions {
 		if s.agent == a {
-			delete(h.sessions, id)
-			dropped = append(dropped, s)
+			if taken := h.takeSessionLocked(id); taken != nil {
+				dropped = append(dropped, taken)
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -196,10 +241,12 @@ func (h *Hub) removeAgent(a *agent) {
 
 func (h *Hub) handleAgentMessage(a *agent, msg *protocol.Message) {
 	switch msg.Type {
+	case protocol.TypeApproval:
+		h.handleApproval(a, msg)
 	case protocol.TypeAnswer, protocol.TypeICE, protocol.TypeStreamStatus:
 		h.mu.RLock()
 		s := h.sessions[msg.SessionID]
-		ok := s != nil && s.agent == a
+		ok := s != nil && s.agent == a && s.approved
 		h.mu.RUnlock()
 		if !ok {
 			if msg.Type != protocol.TypeICE {
@@ -211,6 +258,73 @@ func (h *Hub) handleAgentMessage(a *agent, msg *protocol.Message) {
 		s.viewer.conn.sendMsg(*msg)
 	default:
 		a.conn.sendMsg(protocol.Message{Type: protocol.TypeError, Code: "unknown_type", Message: "Tipo de mensaje no soportado: " + msg.Type})
+	}
+}
+
+// handleApproval procesa la respuesta de la máquina remota a una solicitud de
+// conexión: si acepta, la sesión pasa a aprobada y se le avisa al visor para
+// que recién entonces envíe la oferta SDP; si rechaza, se descarta.
+func (h *Hub) handleApproval(a *agent, msg *protocol.Message) {
+	h.mu.Lock()
+	s := h.sessions[msg.SessionID]
+	if s == nil || s.agent != a || s.approved {
+		h.mu.Unlock()
+		a.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "unknown_session", Message: "Sesión desconocida"})
+		return
+	}
+	if !msg.Approved {
+		s = h.takeSessionLocked(s.id)
+		h.mu.Unlock()
+		h.resolveRequest(s.id, "denied")
+		s.viewer.conn.sendMsg(protocol.Message{
+			Type:      protocol.TypeError,
+			SessionID: s.id,
+			Code:      "approval_denied",
+			Message:   "La máquina remota rechazó la conexión",
+		})
+		h.log.Info("conexión rechazada", "sessionId", s.id, "machineId", s.machineID, "viewerId", s.viewer.id)
+		return
+	}
+	if s.approval != nil {
+		s.approval.Stop()
+		s.approval = nil
+	}
+	s.approved = true
+	h.mu.Unlock()
+
+	h.resolveRequest(s.id, "approved")
+	if err := h.store.CreateSession(s.id, s.machineID, s.viewer.id); err != nil {
+		h.log.Error("no se pudo registrar la sesión en SQLite", "err", err)
+	}
+	h.log.Info("conexión aprobada", "sessionId", s.id, "machineId", s.machineID, "viewerId", s.viewer.id)
+	s.viewer.conn.sendMsg(protocol.Message{Type: protocol.TypeWatchApproved, SessionID: s.id})
+}
+
+// approvalExpired se ejecuta si la máquina remota no responde a tiempo.
+func (h *Hub) approvalExpired(sessionID string) {
+	h.mu.Lock()
+	s := h.sessions[sessionID]
+	if s == nil || s.approved {
+		h.mu.Unlock()
+		return
+	}
+	s = h.takeSessionLocked(sessionID)
+	h.mu.Unlock()
+
+	h.resolveRequest(s.id, "expired")
+	s.agent.conn.sendMsg(protocol.Message{Type: protocol.TypeViewerLeave, SessionID: s.id})
+	s.viewer.conn.sendMsg(protocol.Message{
+		Type:      protocol.TypeError,
+		SessionID: s.id,
+		Code:      "approval_timeout",
+		Message:   "La máquina remota no respondió a tiempo",
+	})
+	h.log.Info("solicitud de conexión expirada", "sessionId", s.id, "machineId", s.machineID, "viewerId", s.viewer.id)
+}
+
+func (h *Hub) resolveRequest(sessionID, status string) {
+	if err := h.store.ResolveConnectionRequest(sessionID, status); err != nil {
+		h.log.Error("no se pudo actualizar la solicitud de conexión", "sessionId", sessionID, "status", status, "err", err)
 	}
 }
 
@@ -230,8 +344,9 @@ func (h *Hub) ServeViewer(ws *websocket.Conn) {
 		var dropped []*session
 		for id, s := range h.sessions {
 			if s.viewer == v {
-				delete(h.sessions, id)
-				dropped = append(dropped, s)
+				if taken := h.takeSessionLocked(id); taken != nil {
+					dropped = append(dropped, taken)
+				}
 			}
 		}
 		h.mu.Unlock()
@@ -273,6 +388,46 @@ func (h *Hub) ServeViewer(ws *websocket.Conn) {
 	}
 }
 
+// ---- PIN ----
+
+func (h *Hub) pinLocked(machineID string, now time.Time) (bool, time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cutoff := now.Add(-pinFailureWindow)
+	var kept []time.Time
+	for _, t := range h.pinFails[machineID] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(h.pinFails, machineID)
+		return false, 0
+	}
+	h.pinFails[machineID] = kept
+	if len(kept) >= pinMaxFailures {
+		unlockAt := kept[len(kept)-1].Add(pinLockDuration)
+		if now.Before(unlockAt) {
+			return true, unlockAt.Sub(now)
+		}
+	}
+	return false, 0
+}
+
+func (h *Hub) recordPinFailure(machineID string, now time.Time) {
+	h.mu.Lock()
+	h.pinFails[machineID] = append(h.pinFails[machineID], now)
+	h.mu.Unlock()
+}
+
+func (h *Hub) clearPinFailures(machineID string) {
+	h.mu.Lock()
+	delete(h.pinFails, machineID)
+	h.mu.Unlock()
+}
+
+// ---- watch / sesiones ----
+
 func (h *Hub) startWatch(v *viewer, msg *protocol.Message) {
 	if msg.SessionID == "" || len(msg.SessionID) > sessionIDMax {
 		v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "bad_session", Message: "sessionId inválido"})
@@ -283,8 +438,53 @@ func (h *Hub) startWatch(v *viewer, msg *protocol.Message) {
 		return
 	}
 
+	h.mu.RLock()
+	_, exists := h.sessions[msg.SessionID]
+	_, online := h.agents[msg.MachineID]
+	h.mu.RUnlock()
+	if exists {
+		v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "session_exists", Message: "La sesión ya existe"})
+		return
+	}
+	if !online {
+		v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "machine_offline", Message: "La máquina no está conectada"})
+		return
+	}
+
+	// El PIN se valida acá, fuera del lock del hub (bcrypt es lento a propósito).
+	if msg.PIN == "" {
+		v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "pin_required", Message: "Esta máquina requiere PIN"})
+		return
+	}
+	now := time.Now()
+	if locked, wait := h.pinLocked(msg.MachineID, now); locked {
+		secs := int(wait.Seconds() + 0.999)
+		if secs < 1 {
+			secs = 1
+		}
+		v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "too_many_attempts", Message: fmt.Sprintf("Demasiados PIN incorrectos; probá de nuevo en %d s", secs)})
+		return
+	}
+	hash, err := h.store.PinHash(msg.MachineID)
+	if err != nil {
+		h.log.Error("leer pin_hash", "machineId", msg.MachineID, "err", err)
+		v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "pin_unavailable", Message: "No se pudo verificar el PIN de la máquina"})
+		return
+	}
+	if hash == "" {
+		v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "pin_unavailable", Message: "La máquina no tiene PIN configurado"})
+		return
+	}
+	if !pinRe.MatchString(msg.PIN) || bcrypt.CompareHashAndPassword([]byte(hash), []byte(msg.PIN)) != nil {
+		h.recordPinFailure(msg.MachineID, now)
+		v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "pin_invalid", Message: "PIN incorrecto"})
+		return
+	}
+	h.clearPinFailures(msg.MachineID)
+
+	// PIN correcto: se crea la sesión pendiente de aprobación en la máquina.
 	h.mu.Lock()
-	if _, exists := h.sessions[msg.SessionID]; exists {
+	if _, dup := h.sessions[msg.SessionID]; dup {
 		h.mu.Unlock()
 		v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "session_exists", Message: "La sesión ya existe"})
 		return
@@ -296,15 +496,21 @@ func (h *Hub) startWatch(v *viewer, msg *protocol.Message) {
 		return
 	}
 	s := &session{id: msg.SessionID, machineID: msg.MachineID, agent: a, viewer: v}
+	s.approval = time.AfterFunc(approvalTimeout, func() { h.approvalExpired(s.id) })
 	h.sessions[s.id] = s
 	h.mu.Unlock()
 
-	if err := h.store.CreateSession(s.id, s.machineID, v.id); err != nil {
-		h.log.Error("no se pudo registrar la sesión en SQLite", "err", err)
+	if err := h.store.CreateConnectionRequest(s.id, s.machineID, v.id); err != nil {
+		h.log.Error("no se pudo registrar la solicitud de conexión en SQLite", "err", err)
 	}
-	h.log.Info("sesión iniciada", "sessionId", s.id, "machineId", s.machineID, "viewerId", v.id)
+	h.log.Info("solicitud de conexión", "sessionId", s.id, "machineId", s.machineID, "viewerId", v.id)
 
-	a.conn.sendMsg(protocol.Message{Type: protocol.TypeViewerJoin, SessionID: s.id, MachineID: s.machineID})
+	a.conn.sendMsg(protocol.Message{
+		Type:      protocol.TypeViewerJoin,
+		SessionID: s.id,
+		MachineID: s.machineID,
+		Message:   "Visor " + shortID(v.id),
+	})
 }
 
 func (h *Hub) unwatch(v *viewer, sessionID string) {
@@ -314,26 +520,50 @@ func (h *Hub) unwatch(v *viewer, sessionID string) {
 		h.mu.Unlock()
 		return
 	}
-	delete(h.sessions, sessionID)
+	s = h.takeSessionLocked(sessionID)
 	h.mu.Unlock()
-	h.finishSession(s, "viewer_left")
+	if s.approved {
+		h.finishSession(s, "viewer_left")
+		return
+	}
+	// Canceló mientras esperaba aprobación.
+	h.resolveRequest(s.id, "cancelled")
+	s.agent.conn.sendMsg(protocol.Message{Type: protocol.TypeViewerLeave, SessionID: s.id})
+	h.log.Info("solicitud cancelada por el visor", "sessionId", s.id, "machineId", s.machineID)
 }
 
 // finishSession cierra una sesión ya quitada del mapa y avisa a la otra parte.
 func (h *Hub) finishSession(s *session, by string) {
-	if err := h.store.EndSession(s.id, "ended"); err != nil {
-		h.log.Error("no se pudo cerrar la sesión en SQLite", "err", err)
+	if s.approved {
+		if err := h.store.EndSession(s.id, "ended"); err != nil {
+			h.log.Error("no se pudo cerrar la sesión en SQLite", "err", err)
+		}
+	} else {
+		outcome := "expired"
+		if by == "viewer_left" {
+			outcome = "cancelled"
+		}
+		h.resolveRequest(s.id, outcome)
 	}
 	switch by {
 	case "viewer_left":
 		s.agent.conn.sendMsg(protocol.Message{Type: protocol.TypeViewerLeave, SessionID: s.id})
 	case "agent_left":
-		s.viewer.conn.sendMsg(protocol.Message{
-			Type:      protocol.TypeStreamStatus,
-			SessionID: s.id,
-			Status:    "ended",
-			Message:   "La máquina remota se desconectó",
-		})
+		if s.approved {
+			s.viewer.conn.sendMsg(protocol.Message{
+				Type:      protocol.TypeStreamStatus,
+				SessionID: s.id,
+				Status:    "ended",
+				Message:   "La máquina remota se desconectó",
+			})
+		} else {
+			s.viewer.conn.sendMsg(protocol.Message{
+				Type:      protocol.TypeError,
+				SessionID: s.id,
+				Code:      "machine_offline",
+				Message:   "La máquina no está conectada",
+			})
+		}
 	}
 	h.log.Info("sesión terminada", "sessionId", s.id, "machineId", s.machineID, "motivo", by)
 }
@@ -342,10 +572,18 @@ func (h *Hub) relayFromViewer(v *viewer, msg *protocol.Message) {
 	h.mu.RLock()
 	s := h.sessions[msg.SessionID]
 	ok := s != nil && s.viewer == v
+	approved := ok && s.approved
 	h.mu.RUnlock()
 	if !ok {
 		if msg.Type != protocol.TypeICE {
 			v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "unknown_session", Message: "Sesión desconocida"})
+		}
+		return
+	}
+	if !approved {
+		// Defensa: nada de SDP/ICE hasta que la máquina remota apruebe.
+		if msg.Type != protocol.TypeICE {
+			v.conn.sendMsg(protocol.Message{Type: protocol.TypeError, SessionID: msg.SessionID, Code: "approval_pending", Message: "La sesión todavía no fue aprobada en la máquina remota"})
 		}
 		return
 	}

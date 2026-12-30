@@ -4,6 +4,7 @@ package store
 import (
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -138,6 +139,43 @@ func (s *Store) EndSession(id, status string) error {
 	_, err := s.db.Exec(`
 		UPDATE sessions SET status = ?, ended_at = ?
 		WHERE id = ? AND ended_at IS NULL`,
+		status, nowUTC(), id)
+	return err
+}
+
+// PinHash devuelve el hash bcrypt del PIN de una máquina ("" si no existe o no
+// tiene PIN configurado).
+func (s *Store) PinHash(machineID string) (string, error) {
+	var hash string
+	err := s.db.QueryRow(`SELECT COALESCE(pin_hash, '') FROM machines WHERE id = ?`, machineID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("leer pin_hash: %w", err)
+	}
+	return hash, nil
+}
+
+// CreateConnectionRequest registra una solicitud de aprobación de conexión
+// (id = sessionId). El estado inicial es 'pending'.
+func (s *Store) CreateConnectionRequest(id, machineID, viewerID string) error {
+	_, err := s.db.Exec(`
+		INSERT INTO connection_requests (id, machine_id, viewer_id, status, created_at)
+		VALUES (?, ?, ?, 'pending', ?)`,
+		id, machineID, viewerID, nowUTC())
+	if err != nil {
+		return fmt.Errorf("crear solicitud de conexión: %w", err)
+	}
+	return nil
+}
+
+// ResolveConnectionRequest cierra una solicitud con el resultado indicado:
+// approved | denied | expired | cancelled.
+func (s *Store) ResolveConnectionRequest(id, status string) error {
+	_, err := s.db.Exec(`
+		UPDATE connection_requests SET status = ?, resolved_at = ?
+		WHERE id = ? AND resolved_at IS NULL`,
 		status, nowUTC(), id)
 	return err
 }

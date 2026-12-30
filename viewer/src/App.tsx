@@ -59,6 +59,7 @@ export default function App() {
                 onRemove={() => client.removeTile(tile.slot)}
                 onSetControlling={(on) => client.setControlling(tile.slot, on)}
                 onControl={(msg) => client.sendControl(tile.slot, msg)}
+                onSubmitPin={(pin) => client.submitPin(tile.slot, pin)}
               />
             ))}
           </div>

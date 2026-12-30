@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
+import type {
+  FormEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
 import { mapVideoPoint, roundCoord, wheelDeltaToNotches } from '../control';
 import type { Point } from '../control';
 import type { ControlButton, ControlMessage, Machine, TileState } from '../types';
@@ -16,10 +20,12 @@ type TileProps = {
   onSetControlling: (on: boolean) => void;
   /** Envía un evento por el data channel; devuelve false si el canal no está abierto. */
   onControl: (msg: ControlMessage) => boolean;
+  onSubmitPin: (pin: string) => void;
 };
 
 const STATUS_LABEL: Record<TileState['status'], string> = {
   empty: 'Vacía',
+  pin: 'PIN',
   connecting: 'Conectando…',
   streaming: 'En vivo',
   error: 'Error',
@@ -47,6 +53,7 @@ export function Tile({
   onRemove,
   onSetControlling,
   onControl,
+  onSubmitPin,
 }: TileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
@@ -370,13 +377,27 @@ export function Tile({
 
         {tile.status === 'empty' && <EmptyOverlay machines={machines} onWatch={onWatch} />}
 
-        {tile.status === 'connecting' && (
-          <div className="overlay">
-            <div className="spinner" />
-            <p>Conectando con la máquina…</p>
-            <span className="mono muted">{tile.machineId}</span>
-          </div>
+        {tile.status === 'pin' && (
+          <PinOverlay title={title} error={tile.error} onSubmit={onSubmitPin} />
         )}
+
+        {tile.status === 'connecting' &&
+          (tile.waitingApproval ? (
+            <div className="overlay">
+              <div className="spinner" />
+              <p>Esperando aprobación en la máquina remota…</p>
+              <span className="muted">
+                Aceptá la solicitud en la ventana de RemoteDesk Agent de {title}
+              </span>
+              <span className="mono muted">{tile.machineId}</span>
+            </div>
+          ) : (
+            <div className="overlay">
+              <div className="spinner" />
+              <p>Conectando con la máquina…</p>
+              <span className="mono muted">{tile.machineId}</span>
+            </div>
+          ))}
 
         {tile.status === 'error' && (
           <div className="overlay overlay-error">
@@ -404,6 +425,64 @@ export function Tile({
         )}
       </div>
     </article>
+  );
+}
+
+function PinOverlay({
+  title,
+  error,
+  onSubmit,
+}: {
+  title: string;
+  error?: string;
+  onSubmit: (pin: string) => void;
+}) {
+  const [pin, setPin] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  // PIN rechazado: limpiar el campo y volver a enfocarlo.
+  useEffect(() => {
+    if (error) {
+      setPin('');
+      inputRef.current?.focus();
+    }
+  }, [error]);
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (pin.length >= 4) onSubmit(pin);
+  };
+
+  return (
+    <div className="overlay overlay-pin">
+      <div className="pin-icon" aria-hidden="true">
+        🔒
+      </div>
+      <p>Esta máquina requiere PIN</p>
+      <span className="muted">{title}</span>
+      <form className="pin-form" onSubmit={submit}>
+        <input
+          ref={inputRef}
+          className="pin-input mono"
+          type="password"
+          inputMode="numeric"
+          autoComplete="off"
+          maxLength={12}
+          placeholder="PIN"
+          aria-label="PIN de la máquina"
+          value={pin}
+          onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
+        />
+        <button type="submit" className="btn btn-primary btn-small" disabled={pin.length < 4}>
+          Conectar
+        </button>
+      </form>
+      {error && <p className="pin-error">{error}</p>}
+    </div>
   );
 }
 

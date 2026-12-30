@@ -433,6 +433,11 @@ body {
   background: var(--red);
 }
 
+.tile-dot-pin {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(79, 140, 255, 0.18);
+}
+
 .tile-name {
   font-weight: 600;
   font-size: 13.5px;
@@ -478,6 +483,11 @@ body {
 .tile-status-error {
   color: #ffb3b5;
   background: rgba(242, 85, 90, 0.14);
+}
+
+.tile-status-pin {
+  color: #b9d2ff;
+  background: rgba(79, 140, 255, 0.16);
 }
 
 .control-toggle {
@@ -613,6 +623,54 @@ body {
   gap: 8px;
   align-items: center;
   margin-top: 2px;
+}
+
+.overlay-pin {
+  background: radial-gradient(circle at 50% 40%, rgba(20, 30, 54, 0.95), rgba(8, 11, 17, 0.97));
+}
+
+.pin-icon {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 13px;
+  font-size: 20px;
+  background: rgba(79, 140, 255, 0.12);
+  border: 1px solid rgba(79, 140, 255, 0.35);
+}
+
+.pin-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 2px;
+}
+
+.pin-input {
+  width: 148px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  letter-spacing: 0.18em;
+  text-align: center;
+  outline: none;
+}
+
+.pin-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(79, 140, 255, 0.2);
+}
+
+.pin-error {
+  margin: 2px 0 0 !important;
+  color: #ffb3b5;
+  font-size: 12.5px !important;
+  max-width: 90%;
 }
 
 .spinner {

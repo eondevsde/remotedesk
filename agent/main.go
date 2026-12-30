@@ -31,7 +31,12 @@ func main() {
 	encoder := flag.String("encoder", "auto", "encoder H.264: auto | nvenc | qsv | amf | x264")
 	ffmpegPath := flag.String("ffmpeg", "ffmpeg", "ruta al ejecutable de FFmpeg")
 	controlOn := flag.Bool("control", true, "permitir control remoto de mouse y teclado")
+	approve := flag.String("approve", "ask", "aprobación de conexiones entrantes: ask (preguntar en consola) | auto (aceptar siempre) | deny (rechazar siempre)")
 	flag.Parse()
+	if *approve != "ask" && *approve != "auto" && *approve != "deny" {
+		fmt.Fprintf(os.Stderr, "valor inválido para -approve: %q (usar ask | auto | deny)\n", *approve)
+		os.Exit(2)
+	}
 
 	cfg, created, err := config.LoadOrCreate(*configPath)
 	if err != nil {
@@ -55,9 +60,15 @@ func main() {
 	if !*controlOn {
 		controlLabel = "deshabilitado (solo ver)"
 	}
+	approvalLabel := map[string]string{
+		"ask":  "preguntar por consola [s/n]",
+		"auto": "automática (aceptar siempre)",
+		"deny": "rechazar siempre",
+	}[*approve]
 	fmt.Printf("│ Alias              : %s\n", cfg.Alias)
 	fmt.Printf("│ Servidor           : %s\n", cfg.ServerURL)
 	fmt.Printf("│ Control remoto     : %s\n", controlLabel)
+	fmt.Printf("│ Aprobación         : %s\n", approvalLabel)
 	fmt.Println("└──────────────────────────────────────────────────")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -82,6 +93,7 @@ func main() {
 		OS:              "windows",
 		Version:         config.Version,
 		Control:         *controlOn,
+		Approval:        *approve,
 		ControlInjector: injector,
 		Capture: capture.Options{
 			FFmpegPath: *ffmpegPath,

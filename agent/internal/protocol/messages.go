@@ -11,6 +11,7 @@ const (
 	TypeRegister     = "register"
 	TypeRegistered   = "registered"
 	TypeViewerJoin   = "viewer_join"
+	TypeApproval     = "approval"
 	TypeViewerLeave  = "viewer_leave"
 	TypeOffer        = "offer"
 	TypeAnswer       = "answer"
@@ -33,6 +34,7 @@ type Message struct {
 	Version   string          `json:"version,omitempty"`
 	SDP       *SDP            `json:"sdp,omitempty"`
 	Candidate json.RawMessage `json:"candidate,omitempty"`
+	Approved  bool            `json:"approved,omitempty"`
 	Status    string          `json:"status,omitempty"`
 	Message   string          `json:"message,omitempty"`
 	Code      string          `json:"code,omitempty"`

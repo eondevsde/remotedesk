@@ -13,9 +13,14 @@ const (
 	// Servidor -> Agente: confirmación de registro.
 	TypeRegistered = "registered"
 
-	// Servidor -> Agente: un visor quiere ver esta máquina.
+	// Servidor -> Agente: un visor quiere ver esta máquina (pide aprobación).
 	TypeViewerJoin = "viewer_join"
-	// Servidor -> Agente: el visor dejó de mirar la sesión.
+	// Agente -> Servidor: respuesta a la solicitud de conexión (approved).
+	TypeApproval = "approval"
+	// Servidor -> Visor: la máquina remota aprobó la conexión; ya se puede
+	// enviar la oferta SDP.
+	TypeWatchApproved = "watch_approved"
+	// Servidor -> Agente: el visor dejó de mirar la sesión (o canceló).
 	TypeViewerLeave = "viewer_leave"
 
 	// Visor -> Servidor -> Agente: oferta SDP.
@@ -50,6 +55,7 @@ type Message struct {
 	Version   string          `json:"version,omitempty"`
 	SDP       *SDP            `json:"sdp,omitempty"`
 	Candidate json.RawMessage `json:"candidate,omitempty"`
+	Approved  bool            `json:"approved,omitempty"`
 	Machines  []Machine       `json:"machines,omitempty"`
 	Status    string          `json:"status,omitempty"`
 	Message   string          `json:"message,omitempty"`

@@ -20,6 +20,8 @@ type PeerEntry = {
   pc: RTCPeerConnection;
   control: RTCDataChannel;
   controlOpen: boolean;
+  /** La máquina remota ya aprobó la conexión (se puede enviar la oferta). */
+  approved: boolean;
   pendingCandidates: RTCIceCandidateInit[];
   remoteSet: boolean;
   closed: boolean;
@@ -59,6 +61,8 @@ export class RemoteDeskClient {
   private slotSeq = 0;
   private retryCounts = new Map<string, number>();
   private retryTimers = new Map<string, number>();
+  // PIN de cada tile, solo en memoria, para reintentos automáticos y "Reintentar".
+  private pins = new Map<string, { machineId: string; pin: string }>();
 
   constructor() {
     this.state = {
@@ -131,7 +135,17 @@ export class RemoteDeskClient {
       for (const tile of [...this.state.tiles]) {
         if (tile.machineId && tile.status === 'connecting' && !tile.sessionId) {
           this.retryCounts.delete(tile.slot);
-          this.startSession(tile.slot, tile.machineId);
+          const saved = this.pins.get(tile.slot);
+          if (saved && saved.machineId === tile.machineId) {
+            this.beginWatch(tile.slot, tile.machineId, saved.pin);
+          } else {
+            this.updateTile(tile.slot, {
+              status: 'pin',
+              control: 'none',
+              controlling: false,
+              waitingApproval: false,
+            });
+          }
         }
       }
     };
@@ -159,18 +173,19 @@ export class RemoteDeskClient {
   private handleSocketClosed(): void {
     this.teardownPeers();
     this.clearAllRetries();
-    const tiles = this.state.tiles.map((t) =>
-      t.machineId
-        ? {
-            ...t,
-            status: 'connecting' as const,
-            sessionId: undefined,
-            error: undefined,
-            control: 'connecting' as const,
-            controlling: false,
-          }
-        : t,
-    );
+    const tiles = this.state.tiles.map((t) => {
+      // Un tile pidiendo PIN no tiene sesión que reanudar.
+      if (t.status === 'pin' || !t.machineId) return t;
+      return {
+        ...t,
+        status: 'connecting' as const,
+        sessionId: undefined,
+        error: undefined,
+        control: 'connecting' as const,
+        controlling: false,
+        waitingApproval: false,
+      };
+    });
     this.setState({ connected: false, tiles, streams: {} });
     this.scheduleReconnect();
   }
@@ -200,6 +215,7 @@ export class RemoteDeskClient {
   /** Deja el tile vacío y avisa al servidor que termine la sesión. */
   clear(slot: string): void {
     this.clearRetry(slot, true);
+    this.pins.delete(slot);
     for (const [sid, entry] of [...this.peers]) {
       if (entry.slot !== slot) continue;
       this.closePeer(sid);
@@ -214,14 +230,19 @@ export class RemoteDeskClient {
       error: undefined,
       control: 'none',
       controlling: false,
+      waitingApproval: false,
     });
   }
 
-  /** Empieza a mirar una máquina en el tile indicado. */
+  /**
+   * Empieza a mirar una máquina en el tile indicado. Primero se pide el PIN de
+   * la máquina; recién al enviarlo (submitPin) se contacta al servidor.
+   */
   watch(slot: string, machineId: string): void {
     const tile = this.state.tiles.find((t) => t.slot === slot);
     if (!tile) return;
     this.clearRetry(slot, true);
+    this.pins.delete(slot);
 
     for (const [sid, entry] of [...this.peers]) {
       if (entry.slot !== slot) continue;
@@ -235,20 +256,41 @@ export class RemoteDeskClient {
       machineId,
       machineAlias: machine?.alias,
       sessionId: undefined,
-      status: 'connecting',
+      status: 'pin',
       error: undefined,
-      control: 'connecting',
+      control: 'none',
       controlling: false,
+      waitingApproval: false,
     });
+  }
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.startSession(slot, machineId);
+  /** Envía el PIN ingresado en el tile y arranca la solicitud de conexión. */
+  submitPin(slot: string, pin: string): boolean {
+    const tile = this.state.tiles.find((t) => t.slot === slot);
+    if (!tile?.machineId) return false;
+    if (tile.status !== 'pin') return false;
+    const clean = pin.trim();
+    if (!/^[0-9]{4,12}$/.test(clean)) {
+      this.updateTile(slot, { status: 'pin', error: 'El PIN tiene entre 4 y 12 dígitos' });
+      return false;
     }
+    this.pins.set(slot, { machineId: tile.machineId, pin: clean });
+    this.clearRetry(slot, true);
+    this.beginWatch(slot, tile.machineId, clean);
+    return true;
   }
 
   retry(slot: string): void {
     const tile = this.state.tiles.find((t) => t.slot === slot);
-    if (tile?.machineId) this.watch(slot, tile.machineId);
+    if (!tile?.machineId) return;
+    this.clearRetry(slot, true);
+    const saved = this.pins.get(slot);
+    if (saved && saved.machineId === tile.machineId) {
+      // Ya tenemos el PIN en memoria: reintentar sin volver a pedirlo.
+      this.beginWatch(slot, tile.machineId, saved.pin);
+    } else {
+      this.watch(slot, tile.machineId);
+    }
   }
 
   // --- control remoto (data channel "control") ---
@@ -309,8 +351,25 @@ export class RemoteDeskClient {
 
   // --- sesiones WebRTC ---
 
-  private startSession(slot: string, machineId: string): void {
+  /**
+   * Crea la PeerConnection y envía "watch" con el PIN. La oferta SDP no se
+   * manda hasta que el servidor avise "watch_approved" (la máquina remota
+   * aceptó la conexión).
+   */
+  private beginWatch(slot: string, machineId: string, pin: string): void {
     this.clearRetry(slot, false);
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      // Sin señalización: queda "Conectando…" y se reanuda al reconectar.
+      this.updateTile(slot, {
+        sessionId: undefined,
+        status: 'connecting',
+        error: undefined,
+        control: 'connecting',
+        controlling: false,
+        waitingApproval: false,
+      });
+      return;
+    }
     const sessionId = randomId();
 
     let pc: RTCPeerConnection;
@@ -352,6 +411,7 @@ export class RemoteDeskClient {
       pc,
       control,
       controlOpen: false,
+      approved: false,
       pendingCandidates: [],
       remoteSet: false,
       closed: false,
@@ -363,6 +423,7 @@ export class RemoteDeskClient {
       error: undefined,
       control: 'connecting',
       controlling: false,
+      waitingApproval: true,
     });
     this.clearStream(slot);
 
@@ -408,11 +469,15 @@ export class RemoteDeskClient {
       }
     };
 
-    if (!this.send({ type: 'watch', sessionId, machineId })) {
+    if (!this.send({ type: 'watch', sessionId, machineId, pin })) {
       this.failSession(sessionId, 'Sin conexión con el servidor');
       return;
     }
+  }
 
+  /** Crea y envía la oferta SDP, una vez aprobada la conexión en la remota. */
+  private sendOffer(entry: PeerEntry): void {
+    const { pc, sessionId } = entry;
     void (async () => {
       try {
         const offer = await pc.createOffer();
@@ -457,9 +522,33 @@ export class RemoteDeskClient {
           sessionId: undefined,
           control: 'none',
           controlling: false,
+          waitingApproval: false,
         });
       }
     }
+  }
+
+  /**
+   * El servidor rechazó el PIN (incorrecto, faltante, bloqueado o no
+   * configurado): se descarta la sesión y el tile vuelve a pedir el PIN.
+   */
+  private handlePinRejected(entry: PeerEntry, message: string): void {
+    const { slot, sessionId } = entry;
+    const tile = this.state.tiles.find((t) => t.slot === slot);
+    const isCurrent = tile?.sessionId === sessionId;
+    this.closePeer(sessionId);
+    if (!isCurrent) return;
+    const saved = this.pins.get(slot);
+    if (saved && saved.machineId === entry.machineId) this.pins.delete(slot);
+    this.clearRetryTimer(slot);
+    this.updateTile(slot, {
+      sessionId: undefined,
+      status: 'pin',
+      error: message,
+      control: 'none',
+      controlling: false,
+      waitingApproval: false,
+    });
   }
 
   /** Vuelve a intentar la sesión del tile tras un corte transitorio. */
@@ -474,6 +563,7 @@ export class RemoteDeskClient {
         sessionId: undefined,
         control: 'none',
         controlling: false,
+        waitingApproval: false,
       });
       return;
     }
@@ -484,6 +574,7 @@ export class RemoteDeskClient {
       sessionId: undefined,
       control: 'none',
       controlling: false,
+      waitingApproval: false,
     });
 
     const timer = window.setTimeout(() => {
@@ -494,7 +585,18 @@ export class RemoteDeskClient {
       }
       // Si el WebSocket está caído, handleSocketClosed/handleOpen ya se encarga.
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-      this.startSession(slot, machineId);
+      const saved = this.pins.get(slot);
+      if (saved && saved.machineId === machineId) {
+        this.beginWatch(slot, machineId, saved.pin);
+      } else {
+        this.updateTile(slot, {
+          status: 'pin',
+          error: undefined,
+          control: 'none',
+          controlling: false,
+          waitingApproval: false,
+        });
+      }
     }, RETRY_DELAY_MS);
     this.retryTimers.set(slot, timer);
   }
@@ -614,12 +716,35 @@ export class RemoteDeskClient {
         break;
       }
 
+      case 'watch_approved': {
+        // La máquina remota aceptó la conexión: recién ahora se manda la oferta.
+        const entry = msg.sessionId ? this.peers.get(msg.sessionId) : undefined;
+        if (!entry || entry.closed || entry.approved) return;
+        entry.approved = true;
+        if (this.peerForSlot(entry.slot) === entry) {
+          this.updateTile(entry.slot, { error: undefined, waitingApproval: false });
+        }
+        this.sendOffer(entry);
+        break;
+      }
+
       case 'error': {
         const detail = msg.message || 'Error del servidor';
-        if (msg.sessionId && this.peers.has(msg.sessionId)) {
-          // machine_offline suele ser pasajero (p. ej. el agente aún se está
-          // volviendo a registrar después de reiniciar el servidor).
-          this.failSession(msg.sessionId, detail, msg.code === 'machine_offline');
+        const entry = msg.sessionId ? this.peers.get(msg.sessionId) : undefined;
+        if (entry) {
+          switch (msg.code) {
+            case 'pin_required':
+            case 'pin_invalid':
+            case 'pin_unavailable':
+            case 'too_many_attempts':
+              this.handlePinRejected(entry, detail);
+              break;
+            default:
+              // machine_offline suele ser pasajero (la máquina se está
+              // reconectando); denial/timeout de aprobación no se reintentan
+              // solos, pero "Reintentar" reutiliza el PIN en memoria.
+              this.failSession(entry.sessionId, detail, msg.code === 'machine_offline');
+          }
         } else {
           console.warn('RemoteDesk servidor:', detail);
         }
@@ -654,6 +779,7 @@ export class RemoteDeskClient {
       status: 'empty',
       control: 'none',
       controlling: false,
+      waitingApproval: false,
     };
   }
 

@@ -6,7 +6,7 @@ export type Machine = {
   lastSeenAt?: string;
 };
 
-export type TileStatus = 'empty' | 'connecting' | 'streaming' | 'error';
+export type TileStatus = 'empty' | 'pin' | 'connecting' | 'streaming' | 'error';
 
 /**
  * Estado del canal de datos "control" del tile:
@@ -27,6 +27,8 @@ export type TileState = {
   control: TileControlState;
   /** El usuario tiene el control activo en este tile (teclado/mouse capturados). */
   controlling: boolean;
+  /** El PIN fue aceptado y se espera que la máquina remota apruebe la conexión. */
+  waitingApproval?: boolean;
 };
 
 export type ViewerState = {
