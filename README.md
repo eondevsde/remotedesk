@@ -136,7 +136,8 @@ permitir el tráfico entrante desde la subred local: el script
 [`scripts/lan-firewall.ps1`](scripts/lan-firewall.ps1) (PowerShell como
 administrador) quita las reglas de bloqueo que Windows cree para
 `remotedesk-agent.exe`, permite el agente y abre TCP 8080 y UDP solo para la
-subred `192.168.100.0/24` (ajustable con `-Subnet`). Sin eso, el síntoma típico
+subred local (por defecto `192.168.1.0/24`; se cambia con `-Subnet` y al
+repetir el script se actualizan las reglas existentes). Sin eso, el síntoma típico
 es que la señalización conecta pero ICE se queda en `checking` y el tile
 muestra “La conexión WebRTC falló”. En Fase 3 se acota el rango de puertos ICE
 y se usa TURN.
@@ -343,8 +344,9 @@ Probado en Windows 11 (AMD, Chrome) con el visor real:
   detiene.
 - Reinicio del agente y caída del servidor: reconexión automática del visor y
   del agente; si la máquina no vuelve en ~15 s, queda el botón “Reintentar”.
-- NVENC y QSV no se pudieron probar con hardware NVIDIA/Intel real (solo se
-  verificó que, si fallan, el agente pasa al siguiente encoder).
+- **QSV** sí se validó en una segunda PC de la LAN (Intel): `-encoder auto`
+  probó `nvenc` (falló), `qsv` y capturó con `encoder=qsv perfil=baseline`
+  (1360×768) sin problemas. NVENC sigue sin probarse con hardware NVIDIA real.
 
 ## Estado verificado (Fase 2)
 
@@ -379,13 +381,18 @@ visor real y el agente `x264`:
   “control no disponible” con **Controlar** deshabilitado y el tooltip
   correspondiente. Al reiniciar el agente con control habilitado, el visor
   reconecta solo y **Controlar** vuelve a estar disponible.
-- **Pendiente de prueba manual**: la inyección real con `SendInput` sobre el
-  escritorio (cursor/teclado físicos) no se ejecutó en la sesión automatizada
-  para no interferir con el uso de la PC; el layout de `INPUT`, las
-  coordenadas y el flujo completo sí quedaron verificados con el modo dry-run y
-  los tests unitarios. Conviene probarla con la PC libre o desde otra máquina
-  de la LAN (y confirmar el ajuste fino en multi-monitor con escalados
-  distintos).
+- **Inyección real con `SendInput` verificada entre dos PCs de la LAN** (agente
+  Windows 11 en la PC controlada, visor Chrome en otra): Win+R abrió
+  “Ejecutar”, se escribió `notepad` + Enter y se abrió el Bloc de notas; se
+  tipearon tres líneas con mayúsculas (Shift), espacios, dígitos y Enter; un
+  clic del mouse dentro del texto movió el cursor de inserción y lo escrito se
+  insertó en ese punto; arrastrar seleccionó texto; clic derecho abrió el menú
+  contextual; Ctrl+End + 30 Enter crearon 30 líneas y la rueda del mouse
+  (evento `wheel` → data channel → `SendInput`) desplazó la vista; Alt+F4 abrió
+  el diálogo de guardar y un clic en “No guardar” cerró el Bloc de notas sin
+  guardar. Todo con el cursor remoto dibujado en el video (`draw_mouse=1`) y el
+  cursor local oculto en modo control. Queda sin probar el ajuste fino en
+  multi-monitor con escalados distintos.
 
 ## Estado verificado (Fase 3 — PIN y aprobación)
 
@@ -416,6 +423,11 @@ dry-run, contra el visor real:
 - **Auditoría**: en SQLite se verificaron los estados `approved`, `denied`,
   `expired` y `cancelled` en `connection_requests`, y que la fila de `sessions`
   se crea recién al aprobarse y se cierra con `ended_at` al terminar.
+- **Prueba real entre dos PCs de la LAN**: el agente de la segunda PC mostró la
+  solicitud en su consola, se respondió `s` + Enter, el visor pasó a streaming
+  y se ejecutó la prueba real de control descrita en la Fase 2. El agente
+  corregido (ping/pong) permaneció conectado más de 5 minutos sin cortes; antes
+  de la corrección se reconectaba cada 70 s.
 
 ## Próximos pasos (plan)
 

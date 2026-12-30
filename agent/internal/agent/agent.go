@@ -276,6 +276,17 @@ func (a *Agent) runOnce(ctx context.Context) error {
 
 	ws.SetReadLimit(1 << 20)
 	_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
+	// El servidor mantiene viva la conexión con pings cada 25 s: cada ping (y
+	// cada mensaje recibido) renueva el plazo de lectura. Al ping se le
+	// responde con pong igual que en el handler por defecto de gorilla.
+	ws.SetPingHandler(func(appData string) error {
+		_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
+		err := ws.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(10*time.Second))
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil
+		}
+		return err
+	})
 	ws.SetPongHandler(func(string) error {
 		return ws.SetReadDeadline(time.Now().Add(wsPongWait))
 	})
@@ -308,6 +319,7 @@ func (a *Agent) runOnce(ctx context.Context) error {
 				readErr <- err
 				return
 			}
+			_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
 			var msg protocol.Message
 			if err := json.Unmarshal(data, &msg); err != nil {
 				a.log.Warn("mensaje inválido del servidor", "err", err)

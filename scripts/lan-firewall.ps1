@@ -1,7 +1,10 @@
 # RemoteDesk - habilita el acceso entrante para usar la app entre PCs de la LAN.
-# Ejecutar como Administrador (pide UAC). Es idempotente: se puede repetir.
+# Ejecutar como Administrador (pide UAC). Es idempotente y se puede repetir; si
+# cambia la subred, actualiza las reglas existentes.
 #   En esta PC:  Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','.\scripts\lan-firewall.ps1'
 #   En otra PC:  irm http://<servidor>:8080/lan-test/firewall.ps1 | iex   (desde PowerShell como administrador)
+#               (opcional: firewall.ps1 -Subnet 192.168.1.0/24  ->  irm ... | iex no pasa parámetros;
+#                para otra subred:  & ([scriptblock]::Create((irm http://<servidor>:8080/lan-test/firewall.ps1))) -Subnet 10.0.0.0/24)
 #
 # Hace tres cosas:
 #   1. Elimina reglas de BLOQUEO de Windows Firewall para remotedesk-agent.exe
@@ -9,9 +12,9 @@
 #      prioridad sobre cualquier regla de permiso).
 #   2. Permite el programa remotedesk-agent.exe desde la subred local (si está
 #      en alguna de las rutas conocidas).
-#   3. Crea reglas de permiso para la subred local: TCP 8080 (señalización,
-#      visor y descarga) y UDP (WebRTC: video y control).
-param([string]$Subnet = '192.168.100.0/24')
+#   3. Crea/actualiza reglas de permiso para la subred local: TCP 8080
+#      (señalización, visor y descarga) y UDP (WebRTC: video y control).
+param([string]$Subnet = '192.168.1.0/24')
 
 $ErrorActionPreference = 'Stop'
 $log = Join-Path $env:TEMP 'remotedesk-firewall.log'
@@ -22,8 +25,10 @@ function Log([string]$msg) {
 }
 
 function Ensure-Rule([string]$Name, [string]$Protocol, [string]$LocalPort) {
-    if (Get-NetFirewallRule -DisplayName $Name -ErrorAction SilentlyContinue) {
-        Log "ya existe: $Name"
+    $existing = Get-NetFirewallRule -DisplayName $Name -ErrorAction SilentlyContinue
+    if ($existing) {
+        Set-NetFirewallRule -DisplayName $Name -RemoteAddress $Subnet -Enabled True -Action Allow -Profile Any
+        Log "actualizada: $Name (origen $Subnet)"
         return
     }
     $params = @{
@@ -65,11 +70,14 @@ try {
     $agent = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($agent) {
         $name = 'RemoteDesk Agent (LAN)'
-        if (-not (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)) {
+        if (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue) {
+            Set-NetFirewallRule -DisplayName $name -RemoteAddress $Subnet -Enabled True -Action Allow -Profile Any
+            Log "actualizada: $name (origen $Subnet)"
+        }
+        else {
             New-NetFirewallRule -DisplayName $name -Direction Inbound -Program $agent -Protocol Any -RemoteAddress $Subnet -Action Allow -Profile Any | Out-Null
             Log "creada: $name ($agent)"
         }
-        else { Log "ya existe: $name" }
     }
     else {
         Log 'no se encontró remotedesk-agent.exe en rutas conocidas (quedan las reglas de puerto)'
