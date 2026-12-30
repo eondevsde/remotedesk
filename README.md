@@ -114,10 +114,16 @@ En el visor:
 ```
 
 Desde otra PC de la LAN: `http://<IP-de-la-PC-servidor>:8080` y el agente con
-`-server ws://<IP-de-la-PC-servidor>:8080/ws/agent`. Si el visor o los agentes
-no conectan entre PCs distintas, permitir en el Firewall de Windows las
-conexiones entrantes del `.exe` y los puertos UDP efímeros de WebRTC (en Fase 3
-se acota el rango de puertos ICE).
+`-server ws://<IP-de-la-PC-servidor>:8080/ws/agent`. Para que el servidor y el
+WebRTC (UDP) funcionen entre PCs distintas, en **cada PC** de la LAN hay que
+permitir el tráfico entrante desde la subred local: el script
+[`scripts/lan-firewall.ps1`](scripts/lan-firewall.ps1) (PowerShell como
+administrador) quita las reglas de bloqueo que Windows cree para
+`remotedesk-agent.exe`, permite el agente y abre TCP 8080 y UDP solo para la
+subred `192.168.100.0/24` (ajustable con `-Subnet`). Sin eso, el síntoma típico
+es que la señalización conecta pero ICE se queda en `checking` y el tile
+muestra “La conexión WebRTC falló”. En Fase 3 se acota el rango de puertos ICE
+y se usa TURN.
 
 ## Configuración
 
