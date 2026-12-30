@@ -252,6 +252,38 @@ Si la máquina no está en línea, el servidor responde `error` con
 La máquina remota aceptó la conexión. Recién al recibirlo el visor crea y
 envía la oferta SDP.
 
+### `ice_config` (opcional, al conectarse el WebSocket)
+
+Si el servidor tiene STUN/TURN configurado (`-stun`, `-turn`, `-turn-secret` o
+`-turn-user`/`-turn-pass`), lo envía una vez por conexión del visor, antes de
+cualquier `watch`:
+
+```json
+{
+  "type": "ice_config",
+  "iceServers": [
+    { "urls": ["stun:rd.ejemplo.com:3478"] },
+    {
+      "urls": ["turn:rd.ejemplo.com:3478?transport=udp", "turn:rd.ejemplo.com:3478?transport=tcp"],
+      "username": "1798639349:viewer-d5f506f3",
+      "credential": "G5ukW/+8Ikhswn4eNgHthHYc5N8="
+    }
+  ]
+}
+```
+
+- El visor guarda `iceServers` y lo pasa a cada `RTCPeerConnection` (tiles
+  nuevos y reconexiones). Si no llega `ice_config`, usa `iceServers: []` (solo
+  candidatos host, LAN).
+- Las credenciales TURN son **efímeras** y compatibles con coturn
+  (`use-auth-secret` + `static-auth-secret`): `username` =
+  `<expiración-unix>:<etiqueta>` y `credential` =
+  `base64(HMAC-SHA1(secreto, username))`. Se regeneran en cada conexión del
+  WebSocket (vigencia `-turn-ttl`, 12 h por defecto). El secreto no se envía.
+- El agente no recibe `ice_config` por señalización: se configura con los
+  mismos flags (`-stun`, `-turn`, `-turn-secret`, `-turn-ttl`) y genera sus
+  propias credenciales efímeras por sesión.
+
 ### `answer` / `ice` / `stream_status`
 
 Retransmisión de lo que envía el agente para esa sesión (solo sesiones ya
@@ -290,8 +322,13 @@ se crea recién cuando la solicitud pasa a `approved`.
 - El transporte WebRTC usa **DTLS-SRTP** de forma obligatoria (cifrado nativo
   de WebRTC, sin configuración extra). El data channel `control` viaja por
   SCTP dentro de ese mismo transporte cifrado.
-- En LAN no se usan servidores STUN/TURN (`iceServers: []`); los candidatos
-  host alcanzan. Para internet se agregan STUN/TURN (coturn) y TLS/WSS.
+- En LAN no hace falta STUN/TURN (`iceServers: []`); los candidatos host
+  alcanzan. Para internet el servidor manda `ice_config` con STUN/TURN (coturn)
+  y el agente se configura con los mismos datos; las credenciales TURN son
+  efímeras (HMAC-SHA1 del secreto compartido) y el transporte de video/control
+  sigue cifrado por DTLS-SRTP aunque pase por el relay. Para internet conviene
+  además HTTPS/WSS (TLS directo con `-tls-cert/-tls-key` o un proxy inverso
+  como Caddy).
 - **PIN y aprobación (Fase 3)**: desde el `watch` el servidor exige el PIN de
   la máquina (hash bcrypt, 4–12 dígitos) con límite de intentos (5 fallos por
   minuto → bloqueo de 30 s) y la máquina debe aprobar la conexión (pregunta

@@ -8,6 +8,7 @@ type ServerMessage = {
   sdp?: { type: string; sdp: string };
   candidate?: RTCIceCandidateInit;
   machines?: Machine[];
+  iceServers?: Array<{ urls: string[]; username?: string; credential?: string }>;
   status?: string;
   message?: string;
   code?: string;
@@ -63,6 +64,8 @@ export class RemoteDeskClient {
   private retryTimers = new Map<string, number>();
   // PIN de cada tile, solo en memoria, para reintentos automáticos y "Reintentar".
   private pins = new Map<string, { machineId: string; pin: string }>();
+  // Servidores STUN/TURN que envía el servidor en ice_config (vacío = solo LAN).
+  private iceServers: RTCIceServer[] = [];
 
   constructor() {
     this.state = {
@@ -374,8 +377,9 @@ export class RemoteDeskClient {
 
     let pc: RTCPeerConnection;
     try {
-      // Fase 1: solo LAN, sin STUN/TURN. En Fase 3 se agregan iceServers.
-      pc = new RTCPeerConnection({ iceServers: [] });
+      // STUN/TURN según la configuración que mandó el servidor (ice_config);
+      // sin configuración queda vacío y se usan solo candidatos host (LAN).
+      pc = new RTCPeerConnection({ iceServers: this.iceServers });
     } catch (err) {
       this.updateTile(slot, {
         status: 'error',
@@ -643,6 +647,18 @@ export class RemoteDeskClient {
 
   private handleMessage(msg: ServerMessage): void {
     switch (msg.type) {
+      case 'ice_config': {
+        // Se recibe al conectarse el WebSocket (antes de cualquier watch).
+        // Las credenciales TURN son efímeras; las siguientes conexiones usan
+        // las que llegaron en la última conexión del WebSocket.
+        this.iceServers = (msg.iceServers ?? []).map((s) => ({
+          urls: s.urls,
+          ...(s.username ? { username: s.username } : {}),
+          ...(s.credential ? { credential: s.credential } : {}),
+        }));
+        break;
+      }
+
       case 'machines': {
         const machines = msg.machines ?? [];
         let tilesChanged = false;

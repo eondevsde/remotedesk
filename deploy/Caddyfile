@@ -1,0 +1,11 @@
+# RemoteDesk — proxy inverso con HTTPS/WSS automático (Let's Encrypt).
+# Reemplazar rd.ejemplo.com por el dominio (registro A -> IP del VPS) y copiar
+# a /etc/caddy/Caddyfile. El servidor de señalización escucha en 127.0.0.1:8080
+# (HTTP simple) detrás de Caddy; Caddy renueva el certificado solo.
+#
+# Con esto:
+#   - Visor:  https://rd.ejemplo.com   (el WS del visor usa wss:// al mismo host)
+#   - Agente: -server wss://rd.ejemplo.com/ws/agent
+rd.ejemplo.com {
+	reverse_proxy 127.0.0.1:8080
+}

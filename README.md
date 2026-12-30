@@ -5,22 +5,25 @@ funcionalidad de AnyDesk (sin clonar marca ni código). El objetivo final es
 **ver y controlar varias computadoras Windows a la vez en una grilla**, tanto
 en LAN como por internet.
 
-**Estado actual: Fases 0, 1 y 2 completas + Fase 3 (PIN y aprobación de conexión).**
+**Estado actual: Fases 0, 1 y 2 completas + Fase 3 (PIN, aprobación, STUN/TURN y TLS/WSS).**
 El agente captura la pantalla, la codifica en H.264 y la envía por WebRTC; el
 visor web muestra una grilla de 3 o más tiles con video en vivo y permite
 controlar el mouse y el teclado de cada máquina desde su tile (data channel
 `control` → `SendInput` en Windows). Cada conexión exige el **PIN** de la
-máquina y la **aprobación** de la persona frente a ella. Todavía no hay
-internet/TURN/TLS, audio, archivos ni acceso desatendido gratuito (aunque se
-puede activar con `-approve=auto`).
+máquina y la **aprobación** de la persona frente a ella. Para internet ya están
+el soporte de **STUN/TURN** (credenciales TURN efímeras compatibles con
+coturn) y **HTTPS/WSS**; falta desplegarlo en un VPS y probarlo entre redes
+distintas (ver [`docs/deploy-vps.md`](docs/deploy-vps.md)). Todavía no hay
+audio, archivos ni acceso desatendido gratuito (se puede activar con
+`-approve=auto`).
 
 ## Stack
 
 | Pieza | Tecnología |
 |---|---|
 | Agente (Windows) | **Go** + FFmpeg (`ddagrab`/DXGI Desktop Duplication, H.264 NVENC/QSV/AMF, fallback x264) + `SendInput` para mouse y teclado |
-| Señalización | **Go** + WebSocket (`gorilla/websocket`) + SQLite (`modernc.org/sqlite`, sin CGO) |
-| Transporte | **WebRTC** con Pion (`github.com/pion/webrtc/v4`): video H.264 + data channel `control` (SCTP sobre DTLS) |
+| Señalización | **Go** + WebSocket (`gorilla/websocket`) + SQLite (`modernc.org/sqlite`, sin CGO); HTTPS/WSS directo o detrás de Caddy |
+| Transporte | **WebRTC** con Pion (`github.com/pion/webrtc/v4`): video H.264 + data channel `control` (SCTP sobre DTLS); STUN/TURN (coturn) con credenciales efímeras |
 | Visor | **React + TypeScript** (Vite) — grilla de tiles, un `RTCPeerConnection` por tile |
 | Base de datos | **SQLite** (`server/internal/store/schema.sql`) |
 
@@ -35,12 +38,15 @@ RemoteDesk/
 │       ├── capture/             # FFmpeg ddagrab + parser Annex-B H.264
 │       ├── config/              # %APPDATA%\RemoteDesk\agent.json
 │       ├── control/             # eventos de mouse/teclado → SendInput (Windows)
+│       ├── icecfg/              # STUN/TURN con credenciales efímeras (coturn REST)
 │       └── protocol/            # mensajes JSON
 ├── server/                      # Servidor de señalización Go
 │   ├── main.go
+│   ├── cmd/dev-turn/            # TURN mínimo para pruebas locales (no producción)
 │   └── internal/
 │       ├── api/                 # REST (/api/health, /api/machines) + WS + estáticos
 │       ├── hub/                 # registro de agentes/visores y enrutamiento de sesiones
+│       ├── icecfg/              # STUN/TURN y credenciales efímeras para el visor
 │       ├── protocol/            # mensajes JSON
 │       └── store/               # SQLite: schema.sql + consultas
 ├── viewer/                      # Visor React + TypeScript (Vite)
@@ -49,7 +55,10 @@ RemoteDesk/
 │       ├── control.ts           # mapeo de coordenadas del video y rueda
 │       ├── components/Tile.tsx  # tile de video, estados y captura de mouse/teclado
 │       └── App.tsx, styles.css
-├── docs/protocol.md             # protocolo de señalización
+├── deploy/                      # ejemplos para VPS: coturn, Caddy y systemd
+├── docs/
+│   ├── protocol.md              # protocolo de señalización
+│   └── deploy-vps.md            # guía de despliegue en internet (VPS + coturn)
 ├── scripts/
 │   ├── dev.ps1                  # abre servidor + visor (Vite) + agente
 │   ├── build.ps1                # compila binarios y visor
@@ -160,6 +169,13 @@ Flags útiles (`remotedesk-agent.exe -h`):
 | `-ffmpeg` | `ffmpeg` | ruta al ejecutable de FFmpeg |
 | `-control` | `true` | permitir control remoto de mouse y teclado (`false` = solo ver) |
 | `-approve` | `ask` | aprobación de conexiones: `ask` pregunta `[s/n]` en la consola, `auto` acepta siempre (desatendido), `deny` rechaza siempre. El PIN se exige igual |
+| `-stun` | vacío | URLs STUN separadas por coma, ej. `stun:rd.ejemplo.com:3478` |
+| `-turn` | vacío | URLs TURN separadas por coma, ej. `turn:rd.ejemplo.com:3478?transport=udp,turn:rd.ejemplo.com:3478?transport=tcp` |
+| `-turn-secret` | vacío | secreto compartido de coturn (`use-auth-secret`): el agente genera credenciales TURN efímeras (`<expiración>:agent-<id>` + HMAC-SHA1) |
+| `-turn-user` / `-turn-pass` | vacío | alternativa: usuario y contraseña TURN estáticos |
+| `-turn-ttl` | `1h` | vigencia de las credenciales TURN efímeras del agente |
+| `-tls-ca` | vacío | certificado PEM de una CA propia para `wss://` (certificado no público) |
+| `-tls-skip-verify` | `false` | no verificar el certificado TLS del servidor (solo pruebas) |
 
 `REMOTEDESK_CONTROL_DRYRUN=1` (variable de entorno, solo diagnóstico): el agente
 recorre todo el camino de control (data channel → handler → coordenadas) pero
@@ -182,6 +198,16 @@ access unit que el IDR y el visor no depende de paquetes previos.
 | `-addr` | `:8080` | dirección de escucha |
 | `-db` | `remotedesk.db` | archivo SQLite |
 | `-static` | vacío | carpeta del visor compilado (`viewer/dist`) |
+| `-stun` | vacío | URLs STUN que se mandan al visor en `ice_config` |
+| `-turn` | vacío | URLs TURN que se mandan al visor (mismo formato que en el agente) |
+| `-turn-secret` | vacío | secreto compartido de coturn: el servidor manda credenciales TURN efímeras a cada visor |
+| `-turn-user` / `-turn-pass` | vacío | alternativa: credenciales TURN estáticas para el visor |
+| `-turn-ttl` | `12h` | vigencia de las credenciales TURN efímeras del visor |
+| `-tls-cert` / `-tls-key` | vacío | si se indican ambos, sirve HTTPS/WSS directamente (si no, HTTP para LAN o detrás de Caddy/Nginx) |
+
+El despliegue completo en internet (VPS + coturn + Caddy + systemd) está paso a
+paso en [`docs/deploy-vps.md`](docs/deploy-vps.md); los archivos de ejemplo
+están en [`deploy/`](deploy).
 
 ## Protocolo y base de datos
 
@@ -281,6 +307,33 @@ access unit que el IDR y el visor no depende de paquetes previos.
   - En el visor el PIN vive **solo en memoria** por tile (para los reintentos
     automáticos y **Reintentar**); **Dejar de ver** o cambiar de máquina lo
     borra y vuelve a pedirlo.
+- **Internet: STUN/TURN y TLS (Fase 3)**:
+  - El servidor recibe `-stun`, `-turn` y `-turn-secret` (o `-turn-user` /
+    `-turn-pass`) y, al conectarse cada visor, le manda `ice_config` con la
+    lista `RTCIceServer`. El visor guarda esa lista y la usa en cada
+    `RTCPeerConnection` (tiles nuevos y reconexiones). Sin ICE configurado no
+    manda nada y el comportamiento es el de la LAN (solo candidatos host).
+  - El agente recibe las mismas URLs por flags (`-stun`, `-turn`,
+    `-turn-secret`, `-turn-ttl`) y las pasa en `webrtc.Configuration` al crear
+    cada PeerConnection. Con TURN configurado, ambos lados obtienen
+    candidatos `relay` en el VPS, así que la conexión funciona aunque las dos
+    PCs estén detrás de NAT simétrico (no hay que abrir puertos en casa).
+  - **Credenciales TURN efímeras** compatibles con coturn (`use-auth-secret` +
+    `static-auth-secret`): usuario `<expiración-unix>:<etiqueta>` y contraseña
+    `base64(HMAC-SHA1(secreto, usuario))`. El visor recibe credenciales nuevas
+    en cada conexión del WebSocket (TTL `-turn-ttl`, 12 h por defecto) y el
+    agente las regenera por sesión (TTL 1 h por defecto). El secreto nunca se
+    manda ni se escribe en los logs (solo un resumen con las URLs).
+  - **TLS/WSS**: el servidor puede terminar TLS él mismo con `-tls-cert` y
+    `-tls-key` (el visor pasa a `wss://` automáticamente al servirse por
+    HTTPS; el agente usa `wss://` con el certificado público o, si es propio,
+    `-tls-ca` / `-tls-skip-verify`), o correr HTTP detrás de Caddy/Nginx que
+    termina TLS. Para `turns:` (TURN sobre TLS) se configura el certificado en
+    coturn.
+  - [`docs/deploy-vps.md`](docs/deploy-vps.md) describe el despliegue completo
+    (VPS + coturn + Caddy + systemd) y [`deploy/`](deploy) trae los archivos de
+    ejemplo. `server/cmd/dev-turn` es un TURN mínimo (solo UDP) para probar
+    los candidatos `relay` en desarrollo; no reemplaza a coturn en producción.
 - **Seguridad desde el inicio**:
   - ID de máquina de 9 dígitos y PIN generados con `crypto/rand` y persistidos
     por el agente; el servidor guarda el PIN como hash bcrypt.
@@ -291,12 +344,16 @@ access unit que el IDR y el visor no depende de paquetes previos.
   - Verificación de PIN con límite de intentos, aprobación obligatoria en la
     máquina remota y sesión creada solo tras la aprobación. La whitelist por
     usuario (`permissions`/`users`) queda para cuando exista autenticación de
-    usuarios; el servidor aún habla HTTP/WS plano (pensado para LAN o detrás
-    de un proxy TLS).
+    usuarios. Para internet, usar HTTPS/WSS (`-tls-cert/-tls-key` o Caddy) y un
+    secreto TURN largo; el tráfico de video/control sigue cifrado por DTLS-SRTP
+    aunque viaje por el relay TURN.
 
 ## Limitaciones conocidas (Fases 1 a 3)
 
-- Solo LAN (sin STUN/TURN, sin internet, sin TLS/WSS propio todavía).
+- Pensado para LAN o para un VPS propio: no hay servidor público/alojado ni
+  configuración automática de TURN; internet requiere desplegar
+  [`docs/deploy-vps.md`](docs/deploy-vps.md) (VPS + coturn + TLS). Sin TURN ni
+  puertos abiertos, dos PCs en redes distintas no conectan.
 - El control remoto solo está implementado en agentes **Windows**; no hay
   portapapeles, archivos, audio ni grabación.
 - **UIPI / escritorio seguro**: `SendInput` no puede inyectar sobre ventanas
@@ -429,12 +486,41 @@ dry-run, contra el visor real:
   corregido (ping/pong) permaneció conectado más de 5 minutos sin cortes; antes
   de la corrección se reconectaba cada 70 s.
 
+## Estado verificado (Fase 3 — STUN/TURN y TLS)
+
+Probado en Windows 11 con el servidor, el agente (`x264`, dry-run) y el visor
+Chrome reales, usando `dev-turn` local (UDP 3478, secreto `s3cr3t`) en lugar
+de coturn:
+
+- **Tests unitarios** (`icecfg` en agente y servidor): derivación de
+  credenciales TURN REST (vector calculado aparte con Python), usuario con
+  expiración, parseo de URLs, TTL por defecto, credenciales estáticas y que el
+  resumen de logs no filtre el secreto.
+- **Visor**: al conectarse el WebSocket recibe `ice_config` con
+  `stun:127.0.0.1:3478` y `turn:127.0.0.1:3478?transport=udp` +
+  `username="<expiración>:viewer-<id>"` y `credential`; se verificó que la
+  contraseña coincide con `base64(HMAC-SHA1(secreto, username))` y que expira
+  a la hora configurada. La oferta SDP de Chrome incluyó candidatos
+  `host`, `srflx` (STUN) y **`relay`** (reserva TURN correcta).
+- **Agente**: con `-stun/-turn/-turn-secret`, la respuesta SDP de Pion incluyó
+  `host`, `srflx` y **`relay`**; ICE conectó, el data channel de control abrió
+  y el video quedó en streaming.
+- **TLS**: servidor con `-tls-cert/-tls-key` (certificado autofirmado de
+  prueba) sirviendo `https://localhost:8443/api/health`, y agente conectando
+  por `wss://localhost:8443/ws/agent` con `-tls-ca cert.pem` (registrado OK).
+  El visor por HTTPS/WSS con certificado autofirmado no se pudo automatizar
+  (Chrome muestra su pantalla de advertencia); con un certificado público de
+  Let's Encrypt usa el mismo camino ya probado en LAN/HTTP.
+- **Pendiente**: desplegar en un VPS real (coturn + Caddy o TLS directo con
+  Let's Encrypt) y probar entre dos redes distintas; y `turns:` (TURN con TLS)
+  si se habilita en coturn.
+
 ## Próximos pasos (plan)
 
-- **Fase 3 — Internet (resto):** VPS con señalización + coturn, STUN/TURN en
-  visor y agentes, TLS/WSS, conexión por ID + PIN desde redes distintas y
-  autenticación propia sobre DTLS-SRTP (la whitelist por usuario queda para
-  cuando existan usuarios).
+- **Fase 3 — Internet (resto):** desplegar en un VPS (coturn + HTTPS/WSS,
+  [`docs/deploy-vps.md`](docs/deploy-vps.md)) y validar la conexión entre redes
+  distintas; autenticación de usuarios/whitelist por usuario (hoy el acceso es
+  por PIN + aprobación).
 - **Fase 4 — Calidad de vida:** diálogo gráfico/bandeja para aprobar
   conexiones, portapapeles, archivos, audio, grabación, multi-monitor,
   whitelist, 2FA, auditoría completa.

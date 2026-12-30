@@ -40,26 +40,39 @@ const (
 	// Servidor -> Visor: lista actualizada de máquinas.
 	TypeMachines = "machines"
 
+	// Servidor -> Visor: servidores STUN/TURN a usar en las RTCPeerConnection
+	// (se envía al conectarse si el servidor tiene ICE configurado).
+	TypeICEConfig = "ice_config"
+
 	// Servidor -> Cliente: error.
 	TypeError = "error"
 )
 
 // Message es el sobre común de todos los mensajes JSON.
 type Message struct {
-	Type      string          `json:"type"`
-	SessionID string          `json:"sessionId,omitempty"`
-	MachineID string          `json:"machineId,omitempty"`
-	Alias     string          `json:"alias,omitempty"`
-	OS        string          `json:"os,omitempty"`
-	PIN       string          `json:"pin,omitempty"`
-	Version   string          `json:"version,omitempty"`
-	SDP       *SDP            `json:"sdp,omitempty"`
-	Candidate json.RawMessage `json:"candidate,omitempty"`
-	Approved  bool            `json:"approved,omitempty"`
-	Machines  []Machine       `json:"machines,omitempty"`
-	Status    string          `json:"status,omitempty"`
-	Message   string          `json:"message,omitempty"`
-	Code      string          `json:"code,omitempty"`
+	Type       string          `json:"type"`
+	SessionID  string          `json:"sessionId,omitempty"`
+	MachineID  string          `json:"machineId,omitempty"`
+	Alias      string          `json:"alias,omitempty"`
+	OS         string          `json:"os,omitempty"`
+	PIN        string          `json:"pin,omitempty"`
+	Version    string          `json:"version,omitempty"`
+	SDP        *SDP            `json:"sdp,omitempty"`
+	Candidate  json.RawMessage `json:"candidate,omitempty"`
+	Approved   bool            `json:"approved,omitempty"`
+	Machines   []Machine       `json:"machines,omitempty"`
+	ICEServers []ICEServer     `json:"iceServers,omitempty"`
+	Status     string          `json:"status,omitempty"`
+	Message    string          `json:"message,omitempty"`
+	Code       string          `json:"code,omitempty"`
+}
+
+// ICEServer es un servidor STUN/TURN con credenciales opcionales; coincide con
+// la forma de RTCIceServer del navegador.
+type ICEServer struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
 }
 
 // SDP es una descripción de sesión (offer/answer).

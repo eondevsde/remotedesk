@@ -9,12 +9,14 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"remotedesk/agent/internal/agent"
 	"remotedesk/agent/internal/capture"
 	"remotedesk/agent/internal/config"
 	"remotedesk/agent/internal/control"
+	"remotedesk/agent/internal/icecfg"
 )
 
 func main() {
@@ -32,6 +34,14 @@ func main() {
 	ffmpegPath := flag.String("ffmpeg", "ffmpeg", "ruta al ejecutable de FFmpeg")
 	controlOn := flag.Bool("control", true, "permitir control remoto de mouse y teclado")
 	approve := flag.String("approve", "ask", "aprobación de conexiones entrantes: ask (preguntar en consola) | auto (aceptar siempre) | deny (rechazar siempre)")
+	stun := flag.String("stun", "", "URLs STUN separadas por coma (ej. stun:turn.ejemplo.com:3478)")
+	turn := flag.String("turn", "", "URLs TURN separadas por coma (ej. turn:turn.ejemplo.com:3478?transport=udp,turns:turn.ejemplo.com:5349?transport=tcp)")
+	turnSecret := flag.String("turn-secret", "", "secreto compartido de coturn (use-auth-secret) para credenciales TURN efímeras")
+	turnUser := flag.String("turn-user", "", "usuario TURN estático (alternativa a -turn-secret)")
+	turnPass := flag.String("turn-pass", "", "contraseña TURN estática (junto con -turn-user)")
+	turnTTL := flag.Duration("turn-ttl", icecfg.DefaultTURNTTL, "vigencia de las credenciales TURN efímeras que usa el agente")
+	tlsCA := flag.String("tls-ca", "", "certificado PEM de la CA para wss:// con certificado propio (opcional)")
+	tlsSkip := flag.Bool("tls-skip-verify", false, "no verificar el certificado TLS del servidor (solo pruebas)")
 	flag.Parse()
 	if *approve != "ask" && *approve != "auto" && *approve != "deny" {
 		fmt.Fprintf(os.Stderr, "valor inválido para -approve: %q (usar ask | auto | deny)\n", *approve)
@@ -65,10 +75,22 @@ func main() {
 		"auto": "automática (aceptar siempre)",
 		"deny": "rechazar siempre",
 	}[*approve]
-	fmt.Printf("│ Alias              : %s\n", cfg.Alias)
+	iceCfg := icecfg.Config{
+		STUNURLs:   icecfg.ParseURLs(*stun),
+		TURNURLs:   icecfg.ParseURLs(*turn),
+		TURNSecret: *turnSecret,
+		TURNUser:   *turnUser,
+		TURNPass:   *turnPass,
+		TURNTTL:    *turnTTL,
+		Label:      "agent-" + cfg.MachineID,
+	}
+	fmt.Printf("│ Alias              : %s\n", strings.TrimSpace(cfg.Alias))
 	fmt.Printf("│ Servidor           : %s\n", cfg.ServerURL)
 	fmt.Printf("│ Control remoto     : %s\n", controlLabel)
 	fmt.Printf("│ Aprobación         : %s\n", approvalLabel)
+	if iceCfg.Enabled() {
+		fmt.Printf("│ ICE (STUN/TURN)    : %s\n", iceCfg.Summary())
+	}
 	fmt.Println("└──────────────────────────────────────────────────")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -95,6 +117,9 @@ func main() {
 		Control:         *controlOn,
 		Approval:        *approve,
 		ControlInjector: injector,
+		ICE:             iceCfg,
+		TLSCAFile:       *tlsCA,
+		TLSSkipVerify:   *tlsSkip,
 		Capture: capture.Options{
 			FFmpegPath: *ffmpegPath,
 			FPS:        *fps,

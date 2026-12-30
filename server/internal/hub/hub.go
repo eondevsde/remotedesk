@@ -16,6 +16,7 @@ import (
 	"github.com/gorilla/websocket"
 	"golang.org/x/crypto/bcrypt"
 
+	"remotedesk/server/internal/icecfg"
 	"remotedesk/server/internal/protocol"
 	"remotedesk/server/internal/store"
 )
@@ -73,6 +74,41 @@ type Hub struct {
 	viewers  map[string]*viewer
 	sessions map[string]*session
 	pinFails map[string][]time.Time // intentos fallidos de PIN por máquina
+
+	ice icecfg.Options // STUN/TURN que se ofrece a los visores
+}
+
+// SetICE configura los servidores STUN/TURN que el hub entrega a los visores
+// (mensaje ice_config). Debe llamarse antes de empezar a atender conexiones.
+func (h *Hub) SetICE(opts icecfg.Options) {
+	h.mu.Lock()
+	h.ice = opts
+	h.mu.Unlock()
+}
+
+// ICESummary describe la configuración ICE para los logs (sin secretos).
+func (h *Hub) ICESummary() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.ice.Summary()
+}
+
+// viewerICEServers arma la lista ICE para un visor, con credenciales TURN
+// efímeras nuevas en cada llamada.
+func (h *Hub) viewerICEServers(viewerID string) []protocol.ICEServer {
+	h.mu.RLock()
+	opts := h.ice
+	h.mu.RUnlock()
+	if !opts.Enabled() {
+		return nil
+	}
+	label := "viewer-" + shortID(viewerID)
+	servers := opts.Servers(time.Now(), label)
+	out := make([]protocol.ICEServer, 0, len(servers))
+	for _, s := range servers {
+		out = append(out, protocol.ICEServer{URLs: s.URLs, Username: s.Username, Credential: s.Credential})
+	}
+	return out
 }
 
 // New crea un Hub.
@@ -364,6 +400,10 @@ func (h *Hub) ServeViewer(ws *websocket.Conn) {
 
 	// Snapshot inicial de máquinas.
 	c.sendMsg(protocol.Message{Type: protocol.TypeMachines, Machines: h.machineList()})
+	// Configuración STUN/TURN (si la hay) para las RTCPeerConnection del visor.
+	if ice := h.viewerICEServers(v.id); len(ice) > 0 {
+		c.sendMsg(protocol.Message{Type: protocol.TypeICEConfig, ICEServers: ice})
+	}
 
 	for {
 		_, data, err := ws.ReadMessage()

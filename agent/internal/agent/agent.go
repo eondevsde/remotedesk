@@ -5,6 +5,8 @@ package agent
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 
 	"remotedesk/agent/internal/capture"
 	"remotedesk/agent/internal/control"
+	"remotedesk/agent/internal/icecfg"
 	"remotedesk/agent/internal/protocol"
 )
 
@@ -38,8 +41,14 @@ type Options struct {
 	// ControlInjector permite reemplazar SendInput (diagnóstico/pruebas). Si es
 	// nil se usa SendInput en Windows.
 	ControlInjector control.Injector
-	Capture         capture.Options
-	Log             *slog.Logger
+	// ICE configura STUN/TURN para las PeerConnection (vacío = solo LAN).
+	ICE icecfg.Config
+	// TLSCAFile es un certificado PEM de CA para wss:// con certificado propio.
+	TLSCAFile string
+	// TLSSkipVerify desactiva la verificación TLS (solo pruebas).
+	TLSSkipVerify bool
+	Capture       capture.Options
+	Log           *slog.Logger
 }
 
 // consoleLine es una línea leída de stdin con su hora de llegada, para poder
@@ -145,6 +154,7 @@ func New(opts Options) *Agent {
 	}
 	a.stream = newStreamer(opts.Capture, a.log, a.handlePipelineError)
 	a.api = buildH264API(a.log)
+	a.log.Info("configuración ICE", "ice", opts.ICE.Summary())
 	if opts.Control {
 		rect, err := control.MonitorRect(opts.Capture.Monitor)
 		if err != nil {
@@ -249,9 +259,37 @@ func (a *Agent) Run(ctx context.Context) {
 // en lugar de quedar colgado sobre una conexión medio abierta.
 const wsPongWait = 70 * time.Second
 
+// tlsConfig arma la configuración TLS del cliente WebSocket según -tls-ca y
+// -tls-skip-verify. Devuelve nil para usar la configuración por defecto.
+func (a *Agent) tlsConfig() (*tls.Config, error) {
+	if a.opts.TLSSkipVerify {
+		a.log.Warn("TLS sin verificación de certificado (-tls-skip-verify): solo para pruebas")
+		return &tls.Config{InsecureSkipVerify: true}, nil //nolint:gosec
+	}
+	if a.opts.TLSCAFile == "" {
+		return nil, nil
+	}
+	pem, err := os.ReadFile(a.opts.TLSCAFile)
+	if err != nil {
+		return nil, fmt.Errorf("leer -tls-ca: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, errors.New("no se pudo interpretar el certificado PEM de -tls-ca")
+	}
+	return &tls.Config{RootCAs: pool}, nil
+}
+
 func (a *Agent) runOnce(ctx context.Context) error {
 	dialer := *websocket.DefaultDialer
 	dialer.HandshakeTimeout = 10 * time.Second
+	tlsCfg, err := a.tlsConfig()
+	if err != nil {
+		return err
+	}
+	if tlsCfg != nil {
+		dialer.TLSClientConfig = tlsCfg
+	}
 	ws, _, err := dialer.DialContext(ctx, a.opts.ServerURL, nil)
 	if err != nil {
 		return err
@@ -423,7 +461,9 @@ func (a *Agent) handleOffer(msg *protocol.Message) error {
 		return err
 	}
 
-	pc, err := a.api.NewPeerConnection(webrtc.Configuration{})
+	pc, err := a.api.NewPeerConnection(webrtc.Configuration{
+		ICEServers: a.opts.ICE.Servers(time.Now()),
+	})
 	if err != nil {
 		lease.Release()
 		return fmt.Errorf("crear PeerConnection: %w", err)

@@ -1,0 +1,31 @@
+# RemoteDesk — unidad systemd de ejemplo para el servidor de señalización.
+# Copiar a /etc/systemd/system/remotedesk-server.service y ajustar:
+#   rd.ejemplo.com    -> dominio del VPS
+#   UN_SECRETO_LARGO  -> mismo static-auth-secret de coturn
+# Instalación:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now remotedesk-server
+[Unit]
+Description=RemoteDesk signaling server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# El binario y el visor compilado (viewer/dist) van en /opt/remotedesk
+# (remotedesk-server y dist/). La base SQLite queda en /var/lib/remotedesk.
+ExecStart=/opt/remotedesk/remotedesk-server \
+  -addr 127.0.0.1:8080 \
+  -db /var/lib/remotedesk/remotedesk.db \
+  -static /opt/remotedesk/dist \
+  -stun stun:rd.ejemplo.com:3478 \
+  -turn "turn:rd.ejemplo.com:3478?transport=udp,turn:rd.ejemplo.com:3478?transport=tcp" \
+  -turn-secret UN_SECRETO_LARGO \
+  -turn-ttl 12h
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+StateDirectory=remotedesk
+WorkingDirectory=/opt/remotedesk
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

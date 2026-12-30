@@ -20,6 +20,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'falló la compilación del servidor' }
 } finally { Pop-Location }
 
+Write-Host '>> Compilando dev-turn (TURN mínimo para pruebas locales)...' -ForegroundColor Cyan
+Push-Location (Join-Path $root 'server')
+try {
+    go build -trimpath -ldflags '-s -w' -o (Join-Path $bin 'dev-turn.exe') ./cmd/dev-turn
+    if ($LASTEXITCODE -ne 0) { throw 'falló la compilación de dev-turn' }
+} finally { Pop-Location }
+
 Write-Host '>> Compilando visor (React + TypeScript)...' -ForegroundColor Cyan
 Push-Location (Join-Path $root 'viewer')
 try {
